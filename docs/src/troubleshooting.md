@@ -53,6 +53,18 @@ $ keres migrate <vault>
 Migration is one-way. See
 [Recovery, rotation, and migration](./operations.md#migrating-a-05x-vault).
 
+## `InvalidVault` on a very large vault
+
+A vault whose index snapshot is larger than 64 MiB is rejected before the
+reader allocates it, so the entries cannot be listed or removed. Current
+releases also refuse to write a snapshot past that cap, so this state can only
+come from an older release.
+
+There is no in-place repair command. Restore the vault from a backup. The
+per-entry ciphertext blobs under `d/` are still present, but the names and
+tree structure live in the unreadable snapshot, and deleting
+`.manifest.enc` does not recover them.
+
 ## `incompatible container format`
 
 The file is not a current Keres container. This includes pre-rename Krypton

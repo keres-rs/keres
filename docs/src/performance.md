@@ -73,8 +73,16 @@ Keep the following fixed when comparing runs:
 
 - An object is capped at 1 TiB (2^24 chunks of 64 KiB).
 - A trailer is capped at 1 MiB.
-- A manifest payload is capped at 64 MiB on read.
+- A manifest payload is capped at 64 MiB. The cap is enforced on read and
+  before a snapshot is written, so compaction and rotation refuse to produce a
+  vault the reader would reject.
+- A `vault.config` document is capped at 1 MiB on read and write.
 - Index-log batches are capped at 64 MiB and compacted after 512 records or
   8 MiB.
 
 These limits are hostile-input guards, not tuning knobs.
+
+Computing the encoded snapshot length serializes the catalog on every mutating
+operation. Write cost therefore scales with the number of index entries even
+when a compaction is not due; that is the price of rejecting an unreadable
+snapshot before committing it.

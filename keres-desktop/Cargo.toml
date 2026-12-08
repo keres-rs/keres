@@ -18,8 +18,6 @@ keres = { path = ".." }
 arboard = { version = "3", features = ["wayland-data-control"] }
 rfd = "0.15"
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "thread-pool", "x11", "wayland"] }
-
-[dev-dependencies]
 tempfile = "3"
 
 [profile.dev]

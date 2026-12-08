@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Path to the small UI preferences file (zoom level, ...).
 pub fn prefs_path() -> PathBuf {
@@ -34,40 +36,73 @@ pub fn save_zoom(percent: u16) {
 
 /// Base directory for all Keres state. Override with `KERES_HOME`.
 ///
+/// When `HOME` is unavailable, use `USERPROFILE` on Windows.
 /// Existing Krypton users are transparently pointed at `~/.krypton` when
 /// `~/.keres` does not exist yet, so their old vaults remain reachable for
 /// migration. [`using_legacy_dir`] lets the UI warn about that case.
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("KERES_HOME") {
-        return PathBuf::from(dir);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let modern = PathBuf::from(&home).join(".keres");
-        if modern.exists() {
-            return modern;
-        }
-        let legacy = PathBuf::from(&home).join(".krypton");
-        if legacy.exists() {
-            return legacy;
-        }
-        return modern;
-    }
-    PathBuf::from(".")
+    data_dir_settings().0.clone()
 }
 
 /// Whether [`data_dir`] fell back to the pre-rename Krypton directory.
 pub fn using_legacy_dir() -> bool {
-    if std::env::var_os("KERES_HOME").is_some() {
-        return false;
+    data_dir_settings().1
+}
+
+fn data_dir_settings() -> &'static (PathBuf, bool) {
+    static SETTINGS: OnceLock<(PathBuf, bool)> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        resolve_data_dir(
+            std::env::var_os("KERES_HOME"),
+            std::env::var_os("HOME"),
+            std::env::var_os("USERPROFILE"),
+            Path::exists,
+            || cfg!(windows) && working_dir_has_vaults(),
+        )
+    })
+}
+
+fn resolve_data_dir(
+    override_dir: Option<OsString>,
+    home: Option<OsString>,
+    user_profile: Option<OsString>,
+    exists: impl Fn(&Path) -> bool,
+    keep_working_dir: impl FnOnce() -> bool,
+) -> (PathBuf, bool) {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
+        return (PathBuf::from(dir), false);
     }
-    match std::env::var_os("HOME") {
-        Some(home) => {
-            let modern = PathBuf::from(&home).join(".keres");
-            let legacy = PathBuf::from(&home).join(".krypton");
-            !modern.exists() && legacy.exists()
-        }
-        None => false,
+    let home = home.filter(|dir| !dir.is_empty());
+    let was_missing_home = home.is_none();
+    let Some(home) = home.or_else(|| user_profile.filter(|dir| !dir.is_empty())) else {
+        return (PathBuf::from("."), false);
+    };
+
+    let home = PathBuf::from(home);
+    let modern = home.join(".keres");
+    let legacy = home.join(".krypton");
+    if exists(&modern) {
+        return (modern, false);
     }
+    if exists(&legacy) {
+        return (legacy, true);
+    }
+    // Older Windows builds used the working directory when only USERPROFILE
+    // was set. Keep existing vaults reachable without moving them.
+    if was_missing_home && keep_working_dir() {
+        return (PathBuf::from("."), false);
+    }
+    (modern, false)
+}
+
+fn working_dir_has_vaults() -> bool {
+    let has_vault = |path| {
+        let vault = keres::Vault::new(path);
+        vault.exists() || vault.has_recovery_kit()
+    };
+    has_vault(PathBuf::from("passwords"))
+        || std::fs::read_dir("vaults")
+            .is_ok_and(|entries| entries.flatten().any(|entry| has_vault(entry.path())))
 }
 
 pub fn human_size(n: u64) -> String {
@@ -82,5 +117,55 @@ pub fn human_size(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_data_dir_takes_priority() {
+        let settings = resolve_data_dir(
+            Some("override".into()),
+            Some("home".into()),
+            Some("profile".into()),
+            |_| true,
+            || true,
+        );
+        assert_eq!(settings, ("override".into(), false));
+    }
+
+    #[test]
+    fn uses_windows_profile_when_home_is_absent_or_empty() {
+        for home in [None, Some(OsString::new())] {
+            let settings =
+                resolve_data_dir(None, home, Some("profile".into()), |_| false, || false);
+            assert_eq!(settings, (Path::new("profile").join(".keres"), false));
+        }
+    }
+
+    #[test]
+    fn home_takes_priority_and_legacy_requires_no_modern_dir() {
+        let home = Path::new("home");
+        for modern_exists in [false, true] {
+            let settings = resolve_data_dir(
+                None,
+                Some(home.as_os_str().to_owned()),
+                Some("profile".into()),
+                |path| {
+                    path == home.join(".krypton") || modern_exists && path == home.join(".keres")
+                },
+                || false,
+            );
+            let expected_dir = home.join(if modern_exists { ".keres" } else { ".krypton" });
+            assert_eq!(settings, (expected_dir, !modern_exists));
+        }
+    }
+
+    #[test]
+    fn keeps_existing_windows_working_directory_vaults() {
+        let settings = resolve_data_dir(None, None, Some("profile".into()), |_| false, || true);
+        assert_eq!(settings, (".".into(), false));
     }
 }

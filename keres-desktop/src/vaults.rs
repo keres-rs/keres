@@ -1,6 +1,7 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::passwords::require_new_passphrase;
 use keres::Result;
 use keres::Vault;
 use keres::{KdfParams, Padding, VaultOptions};
@@ -219,11 +220,7 @@ pub fn create_vault_with_options(
     if session.open.is_some() {
         return Err(keres::Error::VaultUnlocked);
     }
-    if password.is_empty() {
-        return Err(keres::Error::Operation(
-            "passphrase must not be empty".into(),
-        ));
-    }
+    require_new_passphrase(password)?;
     if password != confirm {
         return Err(keres::Error::Operation("passphrases do not match".into()));
     }
@@ -320,19 +317,6 @@ pub fn list_entries(session: &VaultSession) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-pub fn entry_is_directory(session: &VaultSession, name: &str) -> Result<bool> {
-    let open = session.open.as_ref().ok_or(keres::Error::VaultLocked)?;
-    Ok(open
-        .vault
-        .list()?
-        .iter()
-        .any(|e| e.name == name && e.is_directory))
-}
-
-fn safe_basename(name: &str) -> &str {
-    name.rsplit('/').next().unwrap_or(name)
-}
-
 pub fn add_file(session: &mut VaultSession) -> Result<String> {
     let source = rfd::FileDialog::new()
         .set_title("Add file to vault")
@@ -382,15 +366,71 @@ pub fn extract_entry(session: &VaultSession, name: &str) -> Result<String> {
         .set_title("Extract to folder")
         .pick_folder()
         .ok_or_else(|| keres::Error::Operation("no destination selected".into()))?;
-    let is_dir = entry_is_directory(session, name)?;
-    let dest = if is_dir {
-        dest_dir
-    } else {
-        dest_dir.join(safe_basename(name))
-    };
     let open = session.open.as_ref().ok_or(keres::Error::VaultLocked)?;
-    let written = open.vault.extract(name, &dest)?;
+    let written = extract_to_folder(&open.vault, name, &dest_dir)?;
     Ok(format!("Extracted '{name}' -> {}", written.display()))
+}
+
+/// Returns the first path that collides with an earlier one after case
+/// folding. Used to avoid silent overwrites on case-insensitive filesystems.
+fn first_case_collision<'a>(mut paths: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    paths.find(|path| !seen.insert(path.to_lowercase()))
+}
+
+fn extract_to_folder(vault: &Vault, name: &str, folder: &Path) -> Result<PathBuf> {
+    let entries = vault.list()?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| keres::Error::EntryNotFound(name.to_string()))?;
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    keres::sanitize::validate_root_name(basename)?;
+    let dest = folder.canonicalize()?.join(basename);
+    if !entry.is_directory {
+        crate::files::write_new_file(&dest, |staged| vault.extract(name, staged))?;
+        return Ok(dest);
+    }
+
+    // On case-insensitive filesystems two case-variant names inside the same
+    // directory resolve to one file, so the library would silently overwrite
+    // the first with the second. Detect that before creating anything.
+    if cfg!(any(windows, target_os = "macos")) {
+        let prefix = format!("{name}/");
+        let relatives = entries
+            .iter()
+            .filter_map(|entry| entry.name.strip_prefix(&prefix));
+        if let Some(collision) = first_case_collision(relatives) {
+            return Err(keres::Error::Operation(format!(
+                "'{name}' contains paths that differ only by case ({collision}); \
+                 they would overwrite each other on this platform"
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dest)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(&dest);
+    created.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            keres::Error::Operation(format!(
+                "{} already exists; choose another destination folder",
+                dest.display()
+            ))
+        } else {
+            error.into()
+        }
+    })?;
+    vault.extract(name, &dest).map_err(|error| {
+        keres::Error::Operation(format!(
+            "{error}. Extraction may have left partial output in {}",
+            dest.display()
+        ))
+    })
 }
 
 pub fn remove_entry(session: &mut VaultSession, name: &str) -> Result<String> {
@@ -419,6 +459,7 @@ pub fn verify_vault(session: &mut VaultSession, password: &str) -> Result<String
 }
 
 pub fn change_vault_password(session: &mut VaultSession, old: &str, new: &str) -> Result<String> {
+    require_new_passphrase(new)?;
     let name = match &session.open {
         Some(o) => o.name.clone(),
         None => return Err(keres::Error::VaultLocked),
@@ -447,11 +488,7 @@ pub fn recover_vault(
     if session.open.is_some() {
         return Err(keres::Error::VaultUnlocked);
     }
-    if new_password.is_empty() {
-        return Err(keres::Error::Operation(
-            "new passphrase must not be empty".into(),
-        ));
-    }
+    require_new_passphrase(new_password)?;
     let path = vault_path(session, name);
     let mut vault = Vault::new(path);
     if !vault.exists() {
@@ -480,6 +517,7 @@ pub fn add_keyslot(
     existing_password: &str,
     new_password: &str,
 ) -> Result<String> {
+    require_new_passphrase(new_password)?;
     let open = session.open.as_mut().ok_or(keres::Error::VaultLocked)?;
     let slot = open.vault.add_keyslot(existing_password, new_password)?;
     Ok(format!("Added keyslot {}", slot.id))
@@ -498,6 +536,7 @@ pub fn rotate_vault(
     old_password: &str,
     new_password: &str,
 ) -> Result<String> {
+    require_new_passphrase(new_password)?;
     let mut open = session.open.take().ok_or(keres::Error::VaultLocked)?;
     match open.vault.rotate(old_password, new_password) {
         Ok(report) => Ok(format!(
@@ -521,6 +560,7 @@ pub fn rotate_vault(
 }
 
 pub fn erase_entry(session: &mut VaultSession, name: &str, new_password: &str) -> Result<String> {
+    require_new_passphrase(new_password)?;
     let mut open = session.open.take().ok_or(keres::Error::VaultLocked)?;
     match open.vault.erase(name, new_password) {
         Ok(report) => Ok(format!(
@@ -531,5 +571,47 @@ pub fn erase_entry(session: &mut VaultSession, name: &str, new_password: &str) -
             session.open = Some(open);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_extraction_creates_a_fresh_child_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("notes.txt"), b"vault contents").unwrap();
+        let mut vault = Vault::new(dir.path().join("vault"));
+        vault
+            .init_with_options("test", VaultOptions::new().kdf(KdfPreset::Fast.params()))
+            .unwrap();
+        vault.add(&source, Some("docs")).unwrap();
+
+        let destination = dir.path().join("output");
+        std::fs::create_dir(&destination).unwrap();
+        let restored = extract_to_folder(&vault, "docs", &destination).unwrap();
+        assert_eq!(restored, destination.canonicalize().unwrap().join("docs"));
+        let restored_file = restored.join("notes.txt");
+        assert_eq!(std::fs::read(&restored_file).unwrap(), b"vault contents");
+
+        std::fs::write(&restored_file, b"local changes").unwrap();
+        assert!(extract_to_folder(&vault, "docs", &destination).is_err());
+        assert_eq!(std::fs::read(restored_file).unwrap(), b"local changes");
+    }
+
+    #[test]
+    fn case_only_name_differences_are_detected() {
+        assert_eq!(
+            first_case_collision(["A.txt", "a.txt"].into_iter()),
+            Some("a.txt")
+        );
+        assert_eq!(first_case_collision(["A.txt", "b.txt"].into_iter()), None);
+        assert_eq!(
+            first_case_collision(["sub/A", "sub/a"].into_iter()),
+            Some("sub/a")
+        );
     }
 }

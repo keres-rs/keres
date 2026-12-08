@@ -59,6 +59,20 @@ use keystore::{KeyStore, VaultConfig};
 use lock::VaultLock;
 use manifest::{EntryMetadata, ManifestMap};
 
+/// Serializes `vault.config`, enforcing the same cap as the reader.
+///
+/// The normal write path and rotation's direct write both go through this
+/// function so the limit cannot drift between them.
+pub(crate) fn encode_config(config: &VaultConfig) -> Result<String> {
+    let json = serde_json::to_string_pretty(config).map_err(|_| Error::InvalidVault)?;
+    if json.len() as u64 > MAX_CONFIG_LEN {
+        return Err(Error::Operation(
+            "vault config exceeds the size limit".into(),
+        ));
+    }
+    Ok(json)
+}
+
 /// Options for creating a new vault.
 ///
 /// The defaults match [`Vault::init`]: no size padding and the library's
@@ -314,7 +328,7 @@ impl Vault {
 
     /// Serializes and atomically replaces `vault.config`.
     fn write_config(&self, config: &VaultConfig) -> Result<()> {
-        let json = serde_json::to_string_pretty(config).map_err(|_| Error::InvalidVault)?;
+        let json = encode_config(config)?;
         crate::fsutil::atomic_write(&self.config_path(), json.as_bytes())
     }
 
@@ -2089,5 +2103,23 @@ mod tests {
 
         let err = vault.keyslots().unwrap_err();
         assert!(matches!(err, Error::InvalidVault));
+    }
+
+    #[test]
+    fn oversized_config_write_preserves_the_existing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(tmp.path().join("vault"));
+        vault.init("pw").unwrap();
+        let config_path = vault.config_path();
+        let original = fs::read(&config_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        value["slots"][0]["id"] = serde_json::Value::String("a".repeat(MAX_CONFIG_LEN as usize));
+        let oversized = VaultConfig::parse(&value.to_string()).unwrap();
+
+        assert!(matches!(
+            vault.write_config(&oversized),
+            Err(Error::Operation(_))
+        ));
+        assert_eq!(fs::read(config_path).unwrap(), original);
     }
 }

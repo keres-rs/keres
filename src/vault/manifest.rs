@@ -8,7 +8,7 @@
 //! * `d/.manifest.enc` — a complete snapshot, written as a universal keres
 //!   container (see [`crate::container`]) with HKDF-from-master key
 //!   derivation and payload type `manifest`. The index JSON is carried in the
-//!   chunk section, so manifests grow past any artificial size limit.
+//!   chunk section, with a size limit on the complete encrypted snapshot.
 //! * `d/.index.log` — an append-only log of encrypted mutation batches that
 //!   extend the snapshot (see [`super::index_log`]).
 //!
@@ -17,7 +17,7 @@
 //! into a fresh snapshot when the log grows large.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -33,9 +33,7 @@ use crate::vault::index_log::{self, LogOp};
 /// SHA-256 length used to bind a log to its snapshot.
 const HASH_LEN: usize = 32;
 
-/// Upper bound on accepted manifest plaintext, guarding against hostile
-/// on-disk files forcing huge allocations (a real vault would need tens of
-/// millions of entries to reach this).
+/// Upper bound on the complete encrypted snapshot, including its framing.
 const MAX_MANIFEST_LEN: u64 = 64 * 1024 * 1024;
 
 /// Current manifest schema version (inside the authenticated payload).
@@ -73,7 +71,7 @@ pub struct EntryMetadata {
 pub(crate) type ManifestMap = BTreeMap<String, EntryMetadata>;
 
 #[derive(Serialize, Deserialize)]
-struct ManifestFile {
+struct ManifestFile<Files> {
     version: u32,
     /// Monotonic index generation, authenticated inside the snapshot.
     ///
@@ -88,7 +86,7 @@ struct ManifestFile {
     /// which means [`Padding::None`].
     #[serde(default, skip_serializing_if = "Padding::is_none")]
     padding: Padding,
-    files: ManifestMap,
+    files: Files,
 }
 
 pub(crate) fn path(vault_dir: &Path) -> std::path::PathBuf {
@@ -184,12 +182,12 @@ fn load_snapshot(vault_dir: &Path, master: &Key) -> Result<(Snapshot, [u8; HASH_
     };
 
     let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_LEN)
+    file.take(MAX_MANIFEST_LEN + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::InvalidVault)?;
 
-    let snapshot_sha256 = index_log::digest(&bytes);
     let snapshot = decode_snapshot(&bytes, master)?;
+    let snapshot_sha256 = index_log::digest(&bytes);
     Ok((snapshot, snapshot_sha256))
 }
 
@@ -231,7 +229,7 @@ pub(crate) fn load_legacy_v2(vault_dir: &Path, master: &Key) -> Result<ManifestM
     };
 
     let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_LEN)
+    file.take(MAX_MANIFEST_LEN + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::InvalidVault)?;
 
@@ -262,7 +260,7 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
         },
     )?;
 
-    let manifest: ManifestFile =
+    let manifest: ManifestFile<ManifestMap> =
         serde_json::from_slice(json.as_slice()).map_err(|_| Error::MalformedPayload)?;
     match manifest.version {
         // Legacy entries deserialize with an empty `id`; migration allocates
@@ -302,14 +300,24 @@ pub(crate) fn save(
     master: &Key,
     padding: Padding,
 ) -> Result<()> {
+    save_with_limit(vault_dir, files, master, padding, MAX_MANIFEST_LEN)
+}
+
+fn save_with_limit(
+    vault_dir: &Path,
+    files: &ManifestMap,
+    master: &Key,
+    padding: Padding,
+    max_len: u64,
+) -> Result<()> {
     padding.validate()?;
     let (mut snapshot, snapshot_sha256) = match load_snapshot(vault_dir, master) {
         Ok(state) => state,
         Err(Error::MigrationRequired) => {
             // The legacy index is replaced wholesale; never try to merge with
             // records that belong to another schema.
+            let blob = encode_with_limit(files, master, 1, padding, max_len)?;
             index_log::remove_all(vault_dir)?;
-            let blob = encode(files, master, 1, padding)?;
             return fsutil::atomic_write(&path(vault_dir), &blob);
         }
         Err(e) => return Err(e),
@@ -338,7 +346,7 @@ pub(crate) fn save(
     let policy_changed = snapshot.padding != padding;
     if policy_changed || log.as_ref().is_some_and(|info| info.should_compact()) {
         let generation = generation.saturating_add(1);
-        let blob = encode(files, master, generation, padding)?;
+        let blob = encode_with_limit(files, master, generation, padding, max_len)?;
         return index_log::compact(vault_dir, &blob, generation);
     }
 
@@ -346,6 +354,11 @@ pub(crate) fn save(
     if ops.is_empty() {
         return Ok(());
     }
+    // A batch can fit in the log while the complete catalog no longer fits
+    // in a snapshot. Check the projected size before appending so future
+    // compaction can always materialize this state.
+    let projected_len = snapshot_encoded_len(files, generation.saturating_add(1), padding)?;
+    ensure_snapshot_fits(projected_len, max_len)?;
     index_log::append(
         vault_dir,
         master,
@@ -412,13 +425,87 @@ pub(crate) fn encode(
     generation: u64,
     padding: Padding,
 ) -> Result<Vec<u8>> {
-    let manifest = ManifestFile {
+    encode_with_limit(files, master, generation, padding, MAX_MANIFEST_LEN)
+}
+
+fn snapshot_file(
+    files: &ManifestMap,
+    generation: u64,
+    padding: Padding,
+) -> ManifestFile<&ManifestMap> {
+    ManifestFile {
         version: MANIFEST_VERSION,
         generation,
         padding,
-        files: files.clone(),
+        files,
+    }
+}
+
+#[derive(Default)]
+struct CountBytes(u64);
+
+impl Write for CountBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts the unpadded, HKDF-based manifest envelope without encrypting or
+/// allocating a second copy of the index.
+fn snapshot_encoded_len(files: &ManifestMap, generation: u64, padding: Padding) -> Result<u64> {
+    let mut json = CountBytes::default();
+    serde_json::to_writer(&mut json, &snapshot_file(files, generation, padding))
+        .map_err(|_| Error::Encryption)?;
+    let chunk_count = json.0.div_ceil(crate::stream::CHUNK_SIZE as u64);
+    let mut trailer = CountBytes::default();
+    serde_json::to_writer(
+        &mut trailer,
+        &container::Trailer {
+            typ: PayloadType::Manifest,
+            name: None,
+            size: json.0,
+            chunk_count: u32::try_from(chunk_count).map_err(|_| Error::Encryption)?,
+        },
+    )
+    .map_err(|_| Error::Encryption)?;
+
+    let kd = KeyDerivation::Hkdf {
+        object_salt: [0; container::SALT_LEN],
     };
+    let mut header = CountBytes::default();
+    kd.write_header(&mut header, container::ENVELOPE_VERSION)?;
+    let record_overhead = (std::mem::size_of::<u32>() + crypto::TAG_LEN) as u64;
+    Ok(header.0
+        + json.0
+        + crate::stream::CHUNKS_END_MARKER.len() as u64
+        + trailer.0
+        + (chunk_count + 1) * record_overhead)
+}
+
+fn ensure_snapshot_fits(len: u64, max_len: u64) -> Result<()> {
+    if len > max_len {
+        return Err(Error::Operation(
+            "vault snapshot exceeds the size limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_with_limit(
+    files: &ManifestMap,
+    master: &Key,
+    generation: u64,
+    padding: Padding,
+    max_len: u64,
+) -> Result<Vec<u8>> {
+    let manifest = snapshot_file(files, generation, padding);
     let json = Zeroizing::new(serde_json::to_vec(&manifest).map_err(|_| Error::Encryption)?);
+    ensure_snapshot_fits(json.len() as u64, max_len)?;
 
     let mut object_salt = [0u8; container::SALT_LEN];
     crypto::fill_random(&mut object_salt);
@@ -438,6 +525,7 @@ pub(crate) fn encode(
         Padding::None,
         None,
     )?;
+    ensure_snapshot_fits(blob.len() as u64, max_len)?;
 
     Ok(blob)
 }
@@ -468,6 +556,52 @@ mod tests {
         std::fs::metadata(vault_dir.join("d").join(index_log::LOG_FILE))
             .unwrap()
             .len()
+    }
+
+    #[test]
+    fn encoded_snapshot_limit_includes_encryption_overhead() {
+        let master = Key::generate();
+        let files = ManifestMap::from([("a".into(), meta("a"))]);
+        let full_size = encode(&files, &master, 1, Padding::None).unwrap().len() as u64;
+
+        let exact = encode_with_limit(&files, &master, 1, Padding::None, full_size).unwrap();
+        assert_eq!(decode(&exact, &master).unwrap(), files);
+        assert!(matches!(
+            encode_with_limit(&files, &master, 1, Padding::None, full_size - 1),
+            Err(Error::Operation(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_catalog_is_rejected_before_appending() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        init(dir, &master, Padding::None).unwrap();
+        let original = ManifestMap::from([("a".into(), meta("a"))]);
+        save(dir, &original, &master, Padding::None).unwrap();
+        let log_path = dir.join("d").join(index_log::LOG_FILE);
+        let original_log = std::fs::read(&log_path).unwrap();
+
+        let mut files = original.clone();
+        let mut entry = meta("larger");
+        entry.original_name = "🦀\"".repeat(crate::stream::CHUNK_SIZE / 5);
+        files.insert("larger".into(), entry);
+        let full_size = encode(&files, &master, 2, Padding::None).unwrap().len() as u64;
+
+        assert_eq!(
+            snapshot_encoded_len(&files, 2, Padding::None).unwrap(),
+            full_size
+        );
+        assert!(matches!(
+            save_with_limit(dir, &files, &master, Padding::None, full_size - 1),
+            Err(Error::Operation(_))
+        ));
+        assert_eq!(std::fs::read(&log_path).unwrap(), original_log);
+        assert_eq!(load(dir, &master).unwrap(), original);
+
+        save_with_limit(dir, &files, &master, Padding::None, full_size).unwrap();
+        assert_eq!(load(dir, &master).unwrap(), files);
     }
 
     #[test]
