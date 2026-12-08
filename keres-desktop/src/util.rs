@@ -153,7 +153,9 @@ mod tests {
                 None,
                 Some(home.as_os_str().to_owned()),
                 Some("profile".into()),
-                |path| path == home.join(".krypton") || modern_exists && path == home.join(".keres"),
+                |path| {
+                    path == home.join(".krypton") || modern_exists && path == home.join(".keres")
+                },
                 || false,
             );
             let expected_dir = home.join(if modern_exists { ".keres" } else { ".krypton" });
@@ -163,8 +165,7 @@ mod tests {
 
     #[test]
     fn keeps_existing_windows_working_directory_vaults() {
-        let settings =
-            resolve_data_dir(None, None, Some("profile".into()), |_| false, || true);
+        let settings = resolve_data_dir(None, None, Some("profile".into()), |_| false, || true);
         assert_eq!(settings, (".".into(), false));
     }
 }

@@ -135,7 +135,7 @@ pub(crate) fn run(
     let digest = sha256_hex(&manifest_blob);
     fsutil::atomic_write(&next_manifest_path(vault_dir), &manifest_blob)?;
 
-    let config_json = serde_json::to_string_pretty(new_config).map_err(|_| Error::InvalidVault)?;
+    let config_json = super::encode_config(new_config)?;
     let old_blobs = old_files
         .values()
         .map(|old| {

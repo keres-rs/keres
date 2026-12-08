@@ -2,7 +2,10 @@ use keres::{Error, Result};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn write_new_file<T>(output: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+pub(crate) fn write_new_file<T>(
+    output: &Path,
+    write: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let already_exists = || {
         Error::Operation(format!(
             "{} already exists; choose a new output path",
@@ -27,6 +30,14 @@ pub(crate) fn write_new_file<T>(output: &Path, write: impl FnOnce(&Path) -> Resu
             error.error.into()
         }
     })?;
+    // `persist_noclobber` renames the staged file into place. The library's own
+    // atomic writes sync the parent directory; do the same here so the new
+    // name is durable after a crash. Best-effort: some filesystems reject
+    // fsync on a directory.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(result)
 }
 
@@ -74,7 +85,9 @@ pub fn decrypt_file(
     if !input.is_file() {
         return Err(Error::Operation("input file does not exist".into()));
     }
-    let original = write_new_file(output, |staged| keres::decrypt_file(password, input, staged))?;
+    let original = write_new_file(output, |staged| {
+        keres::decrypt_file(password, input, staged)
+    })?;
     Ok((
         original.clone(),
         output.to_path_buf(),

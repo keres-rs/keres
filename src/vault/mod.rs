@@ -59,6 +59,20 @@ use keystore::{KeyStore, VaultConfig};
 use lock::VaultLock;
 use manifest::{EntryMetadata, ManifestMap};
 
+/// Serializes `vault.config`, enforcing the same cap as the reader.
+///
+/// The normal write path and rotation's direct write both go through this
+/// function so the limit cannot drift between them.
+pub(crate) fn encode_config(config: &VaultConfig) -> Result<String> {
+    let json = serde_json::to_string_pretty(config).map_err(|_| Error::InvalidVault)?;
+    if json.len() as u64 > MAX_CONFIG_LEN {
+        return Err(Error::Operation(
+            "vault config exceeds the size limit".into(),
+        ));
+    }
+    Ok(json)
+}
+
 /// Options for creating a new vault.
 ///
 /// The defaults match [`Vault::init`]: no size padding and the library's
@@ -314,10 +328,7 @@ impl Vault {
 
     /// Serializes and atomically replaces `vault.config`.
     fn write_config(&self, config: &VaultConfig) -> Result<()> {
-        let json = serde_json::to_string_pretty(config).map_err(|_| Error::InvalidVault)?;
-        if json.len() as u64 > MAX_CONFIG_LEN {
-            return Err(Error::Operation("vault config exceeds the size limit".into()));
-        }
+        let json = encode_config(config)?;
         crate::fsutil::atomic_write(&self.config_path(), json.as_bytes())
     }
 

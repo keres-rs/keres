@@ -489,7 +489,9 @@ fn snapshot_encoded_len(files: &ManifestMap, generation: u64, padding: Padding) 
 
 fn ensure_snapshot_fits(len: u64, max_len: u64) -> Result<()> {
     if len > max_len {
-        return Err(Error::Operation("vault snapshot exceeds the size limit".into()));
+        return Err(Error::Operation(
+            "vault snapshot exceeds the size limit".into(),
+        ));
     }
     Ok(())
 }

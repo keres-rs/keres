@@ -371,10 +371,17 @@ pub fn extract_entry(session: &VaultSession, name: &str) -> Result<String> {
     Ok(format!("Extracted '{name}' -> {}", written.display()))
 }
 
+/// Returns the first path that collides with an earlier one after case
+/// folding. Used to avoid silent overwrites on case-insensitive filesystems.
+fn first_case_collision<'a>(mut paths: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    paths.find(|path| !seen.insert(path.to_lowercase()))
+}
+
 fn extract_to_folder(vault: &Vault, name: &str, folder: &Path) -> Result<PathBuf> {
-    let entry = vault
-        .list()?
-        .into_iter()
+    let entries = vault.list()?;
+    let entry = entries
+        .iter()
         .find(|entry| entry.name == name)
         .ok_or_else(|| keres::Error::EntryNotFound(name.to_string()))?;
     let basename = name.rsplit('/').next().unwrap_or(name);
@@ -383,6 +390,22 @@ fn extract_to_folder(vault: &Vault, name: &str, folder: &Path) -> Result<PathBuf
     if !entry.is_directory {
         crate::files::write_new_file(&dest, |staged| vault.extract(name, staged))?;
         return Ok(dest);
+    }
+
+    // On case-insensitive filesystems two case-variant names inside the same
+    // directory resolve to one file, so the library would silently overwrite
+    // the first with the second. Detect that before creating anything.
+    if cfg!(any(windows, target_os = "macos")) {
+        let prefix = format!("{name}/");
+        let relatives = entries
+            .iter()
+            .filter_map(|entry| entry.name.strip_prefix(&prefix));
+        if let Some(collision) = first_case_collision(relatives) {
+            return Err(keres::Error::Operation(format!(
+                "'{name}' contains paths that differ only by case ({collision}); \
+                 they would overwrite each other on this platform"
+            )));
+        }
     }
 
     #[cfg(unix)]
@@ -577,5 +600,18 @@ mod tests {
         std::fs::write(&restored_file, b"local changes").unwrap();
         assert!(extract_to_folder(&vault, "docs", &destination).is_err());
         assert_eq!(std::fs::read(restored_file).unwrap(), b"local changes");
+    }
+
+    #[test]
+    fn case_only_name_differences_are_detected() {
+        assert_eq!(
+            first_case_collision(["A.txt", "a.txt"].into_iter()),
+            Some("a.txt")
+        );
+        assert_eq!(first_case_collision(["A.txt", "b.txt"].into_iter()), None);
+        assert_eq!(
+            first_case_collision(["sub/A", "sub/a"].into_iter()),
+            Some("sub/a")
+        );
     }
 }

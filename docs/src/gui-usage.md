@@ -44,6 +44,21 @@ cargo run
 See `keres-desktop/README.md` for the data layout, `KERES_HOME`, legacy
 `~/.krypton` fallback, and development commands.
 
+## Extraction and export caveats
+
+The desktop client will not overwrite an existing destination. File outputs
+are staged and committed with a no-clobber rename, and extracting a directory
+always creates a new child folder rather than merging into one that already
+exists. The destination directory is synced after the commit so the new name
+survives a crash.
+
+The no-overwrite check follows the host filesystem. On Windows and macOS the
+client rejects a directory whose entries differ only by case, because they
+would resolve to one file there. Windows reserved device names (`CON`, `NUL`,
+`COM1`, …) are not preflighted and may fail during extraction instead; treat
+extraction as best-effort filtering rather than a guarantee on those
+platforms.
+
 ## Security status
 
 Keres has not had an independent security audit. The desktop app is a showcase

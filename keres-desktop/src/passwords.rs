@@ -103,13 +103,14 @@ fn read_entry(session: &PasswordsStore, entry_name: &str) -> Result<(String, Str
     Ok((password, username))
 }
 
+/// Stores an entry. The secret may be empty: this is an entry payload, not a
+/// vault passphrase, so the blank-passphrase policy does not apply.
 pub fn save_entry(
     session: &mut PasswordsStore,
     name: &str,
     username: &str,
     password: &str,
 ) -> Result<String> {
-    require_new_passphrase(password)?;
     let vault = session.vault.as_mut().ok_or(keres::Error::VaultLocked)?;
     let clean = sanitize_name(name);
     let entry_name = format!("{clean}.txt");
@@ -167,5 +168,17 @@ mod tests {
         assert!(create(&mut store, " ").is_err());
         assert!(!path.exists());
         assert!(store.vault.is_none());
+    }
+
+    #[test]
+    fn stored_entry_secrets_may_be_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PasswordsStore {
+            path: dir.path().join("passwords"),
+            vault: None,
+        };
+        create(&mut store, "pw").unwrap();
+        save_entry(&mut store, "note", "me", "").unwrap();
+        assert_eq!(entry_password(&store, "note.txt").unwrap(), "");
     }
 }

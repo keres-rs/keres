@@ -294,9 +294,9 @@ shared lock silently upgrades to the exclusive lock for that recovery step.
 ### vault.config
 
 `vault.config` is a small JSON document — not a container, because it must be
-parseable before any key exists. Version 3 holds a table of independent
-keyslots, each wrapping the same master key under its own password-derived
-KEK:
+parseable before any key exists. The document is capped at 1 MiB on read and
+on write. Version 3 holds a table of independent keyslots, each wrapping the
+same master key under its own password-derived KEK:
 
 ```json
 {
@@ -476,7 +476,7 @@ Load semantics:
 | Snapshot absent | **error** — only `init` creates the first snapshot; treating it as empty would drop every record on the next save |
 | Snapshot present but damaged, truncated, or unauthentic | **error** — never silently empty |
 | Log present but snapshot absent, or bound to another snapshot/generation | **error** |
-| Snapshot larger than the 64 MiB read cap | rejected before allocation |
+| Snapshot larger than the 64 MiB cap | rejected before allocation on read; writes and rotation refuse a snapshot that would exceed it |
 
 ### Vault operations
 

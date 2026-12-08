@@ -57,6 +57,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Vault entry content-hash checks now compare digests in constant time.
 - Reads of `vault.config` are capped at 1 MiB, so a hostile on-disk file
   cannot force a large allocation before parsing.
+- Vault index snapshots are bounded before they are written. Mutations and
+  rotation now refuse a catalog whose encoded snapshot would exceed the
+  64 MiB limit instead of committing a vault the reader will reject. The
+  check serializes the catalog on each mutation, so write cost scales with
+  index size.
+- `vault.config` writes are capped at 1 MiB to match the reader, including
+  the direct write performed during rotation.
 - Clarified in the container documentation that the envelope version is bound
   through the record AAD domain rather than key derivation; the tamper
   property is unchanged.
@@ -66,6 +73,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whole-vault rollback limitation, and defines a prioritized audit scope
   covering the format, key hierarchy, rollback, metadata leakage, crash
   safety, and API misuse resistance.
+
+### Fixed
+
+- The desktop client no longer overwrites existing files when encrypting,
+  decrypting, or extracting. Outputs are staged and committed with a
+  no-clobber rename, and directory extraction always creates a fresh child
+  folder. Case-only name collisions are rejected before extraction on Windows
+  and macOS; reserved device names remain a documented limitation.
+- The desktop client rejects blank new vault passphrases, resolves its data
+  directory from `USERPROFILE` on Windows, and syncs the destination directory
+  after committing an exported file.
 
 ## [0.7.1] - 2026-11-25
 
