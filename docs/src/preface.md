@@ -26,7 +26,7 @@ Windows.
 
 ## Version
 
-This documentation targets Keres **0.7.x**. The container format is
+This documentation targets Keres **0.8.x**. The container format is
 versioned; the Rust API is not yet stable. Compatibility rules are described
 in [Compatibility](./architecture.md#compatibility-and-versioning).
 

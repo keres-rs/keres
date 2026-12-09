@@ -54,7 +54,7 @@ directly. It is a separate workspace and demonstrates the vault lifecycle,
 keyslots, recovery, migration, padding, and rotation. See
 [`keres-desktop/README.md`](keres-desktop/README.md).
 
-> **Status:** Keres is pre-1.0 (0.7.x). The container format is versioned and
+> **Status:** Keres is pre-1.0 (0.8.x). The container format is versioned and
 > tested, but the public API may still change. The project has not yet had an
 > independent security audit. See
 > [SECURITY.md](https://github.com/Keres-rs/keres/blob/main/SECURITY.md)
@@ -64,7 +64,7 @@ keyslots, recovery, migration, padding, and rotation. See
 
 ```toml
 [dependencies]
-keres = "0.7"
+keres = "0.8"
 ```
 
 The minimum supported Rust version is 1.85. The library builds on Linux,

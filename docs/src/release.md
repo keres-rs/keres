@@ -143,7 +143,7 @@ The archives also carry GitHub build-provenance attestations. With the GitHub
 CLI installed:
 
 ```console
-$ gh attestation verify keres-v0.8.0-x86_64-unknown-linux-gnu.tar.gz \
+$ gh attestation verify keres-v0.8.1-x86_64-unknown-linux-gnu.tar.gz \
     --repo Keres-rs/keres
 ```
 
@@ -163,7 +163,7 @@ mainly for people downloading an archive directly.
 ## Supported versions
 
 Keres is pre-1.0. Security fixes are applied to the latest published release
-(currently the 0.7.x line). Only the current container format is supported;
+(currently the 0.8.x line). Only the current container format is supported;
 legacy formats must be decrypted with the release that wrote them. A 0.5.x
 vault can be upgraded in place with `keres migrate`.
 

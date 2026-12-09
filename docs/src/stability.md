@@ -21,11 +21,11 @@ not silently reinterpret existing data.
 
 ## Pre-1.0 policy (current)
 
-Keres is currently `0.7.x`.
+Keres is currently `0.8.x`.
 
 - **Patch releases** (`0.7.1` → `0.7.2`) fix bugs and security issues without
   intentionally breaking the public API.
-- **Minor releases** (`0.7.x` → `0.8.0`) may include breaking API changes.
+- **Minor releases** (`0.8.x` → `0.9.0`) may include breaking API changes.
   They will be called out in `CHANGELOG.md` with upgrade notes.
 - The on-disk format is never changed in a way that makes existing data
   unreadable without a migration path.

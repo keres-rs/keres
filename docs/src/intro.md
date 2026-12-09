@@ -54,7 +54,7 @@ journals on top of that container.
 
 ## Project status
 
-Keres is **pre-1.0**. The current line is 0.7.x.
+Keres is **pre-1.0**. The current line is 0.8.x.
 
 - The wire format is versioned and covered by committed test vectors.
 - The public Rust API may change between minor releases until 1.0.
