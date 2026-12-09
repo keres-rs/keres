@@ -84,8 +84,11 @@ download without an OS code-signing certificate.
 The `publish-manifests` job then pushes the rendered files into the channel
 repositories:
 
-- `Keres-rs/homebrew-keres`: `Formula/keres.rb`
-- `Keres-rs/scoop-keres`: `bucket/keres.json`
+- `Keres-rs/homebrew-keres`: `Formula/keres-cli.rb`
+- `Keres-rs/scoop-keres`: `bucket/keres-cli.json`
+
+Package names distinguish the parts: `keres-cli` is the CLI, `keres-desktop` is
+the GUI, and the bare name `keres` is the library crate.
 
 That job is optional. It only runs when the `PACKAGING_TOKEN` secret is set, it
 skips a channel repository that does not exist yet, and it is marked
@@ -95,7 +98,7 @@ manifest that would not change is left untouched.
 winget is not automatic. Its manifests live in `microsoft/winget-pkgs`, so a
 maintainer submits a pull request: download the `packaging` artifact from the
 release run and add the three `out/winget/*.yaml` files under
-`manifests/k/Keres/Keres/<version>/`.
+`manifests/k/Keres-rs/keres-cli/<version>/`.
 
 To render by hand instead of using the artifact:
 
@@ -119,10 +122,10 @@ always required.
 Once a channel is published:
 
 ```console
-$ brew install Keres-rs/keres/keres          # macOS and Linux
+$ brew install Keres-rs/keres/keres-cli      # macOS and Linux
 $ scoop bucket add keres https://github.com/Keres-rs/scoop-keres
-$ scoop install keres                        # Windows
-$ winget install --id Keres.Keres            # Windows
+$ scoop install keres-cli                    # Windows
+$ winget install --id Keres-rs.keres-cli     # Windows
 ```
 
 These channels pin the release archive's SHA-256, so they verify the download
@@ -143,7 +146,7 @@ The archives also carry GitHub build-provenance attestations. With the GitHub
 CLI installed:
 
 ```console
-$ gh attestation verify keres-v0.8.1-x86_64-unknown-linux-gnu.tar.gz \
+$ gh attestation verify keres-cli-v<version>-x86_64-unknown-linux-gnu.tar.gz \
     --repo Keres-rs/keres
 ```
 

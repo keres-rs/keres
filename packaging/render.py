@@ -8,11 +8,14 @@ download instead of relying on an OS code-signing certificate.
 
 Outputs (under --out):
 
-    Formula/keres.rb                          Homebrew (macOS arm64/intel, Linux x86_64)
-    scoop/keres.json                          Scoop
-    winget/Keres.Keres.yaml                   winget version manifest
-    winget/Keres.Keres.installer.yaml         winget installer manifest
-    winget/Keres.Keres.locale.en-US.yaml      winget default locale
+    Formula/keres-cli.rb                     Homebrew (macOS arm64/intel, Linux x86_64)
+    scoop/keres-cli.json                     Scoop
+    winget/Keres-rs.keres-cli.yaml           winget version manifest
+    winget/Keres-rs.keres-cli.installer.yaml winget installer manifest
+    winget/Keres-rs.keres-cli.locale.en-US.yaml  winget default locale
+
+The package is named `keres-cli`; the bare name `keres` is the library crate.
+The installed command is still `keres`.
 
 Usage:
 
@@ -35,14 +38,15 @@ REPOSITORY_URL = f"https://github.com/{REPOSITORY}"
 LICENSE_URL = f"{REPOSITORY_URL}/blob/main/LICENSE"
 HOMEPAGE = REPOSITORY_URL
 LICENSE = "Apache-2.0"
-SUMMARY = "Encrypted single-file and vault storage"
+SUMMARY = "Command-line client for Keres encrypted storage"
 DESCRIPTION = (
-    "Keres is an embedded encrypted storage engine: authenticated file "
-    "storage with encrypted names and directory structure, crash-safe "
-    "updates, key rotation, and recovery."
+    "Keres CLI is the reference command-line client for Keres, an embedded "
+    "encrypted storage engine with authenticated file storage, encrypted "
+    "names and directory structure, crash-safe updates, key rotation, and "
+    "recovery."
 )
-PUBLISHER = "Keres"
-PACKAGE_ID = "Keres.Keres"
+PUBLISHER = "Keres-rs"
+PACKAGE_ID = "Keres-rs.keres-cli"
 WINGET_MANIFEST_VERSION = "1.6.0"
 
 
@@ -60,10 +64,10 @@ def release_url(tag: str, name: str) -> str:
 
 def archive_names(tag: str) -> dict[str, str]:
     return {
-        "mac_arm": f"keres-{tag}-aarch64-apple-darwin.tar.gz",
-        "mac_intel": f"keres-{tag}-x86_64-apple-darwin.tar.gz",
-        "linux_x64": f"keres-{tag}-x86_64-unknown-linux-gnu.tar.gz",
-        "win_x64": f"keres-{tag}-x86_64-pc-windows-msvc.zip",
+        "mac_arm": f"keres-cli-{tag}-aarch64-apple-darwin.tar.gz",
+        "mac_intel": f"keres-cli-{tag}-x86_64-apple-darwin.tar.gz",
+        "linux_x64": f"keres-cli-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+        "win_x64": f"keres-cli-{tag}-x86_64-pc-windows-msvc.zip",
     }
 
 
@@ -93,7 +97,7 @@ def render_formula(version: str, tag: str, hashes: dict[str, str], names: dict[s
         linux_section = "\n  on_linux do\n" + "\n\n".join(linux_blocks) + "\n  end\n"
 
     return (
-        "class Keres < Formula\n"
+        "class KeresCli < Formula\n"
         f'  desc "{SUMMARY}"\n'
         f'  homepage "{HOMEPAGE}"\n'
         f'  version "{version}"\n'
@@ -118,7 +122,7 @@ def render_scoop(version: str, tag: str, hashes: dict[str, str]) -> dict:
         "license": LICENSE,
         "architecture": {
             "64bit": {
-                "url": release_url(tag, f"keres-{tag}-x86_64-pc-windows-msvc.zip"),
+                "url": release_url(tag, f"keres-cli-{tag}-x86_64-pc-windows-msvc.zip"),
                 "hash": hashes["win_x64"],
             }
         },
@@ -129,7 +133,7 @@ def render_scoop(version: str, tag: str, hashes: dict[str, str]) -> dict:
                 "64bit": {
                     "url": (
                         f"{REPOSITORY_URL}/releases/download/v$version/"
-                        "keres-v$version-x86_64-pc-windows-msvc.zip"
+                        "keres-cli-v$version-x86_64-pc-windows-msvc.zip"
                     )
                 }
             }
@@ -156,7 +160,7 @@ NestedInstallerFiles:
     PortableCommandAlias: keres
 Installers:
   - Architecture: x64
-    InstallerUrl: {release_url(tag, f"keres-{tag}-x86_64-pc-windows-msvc.zip")}
+    InstallerUrl: {release_url(tag, f"keres-cli-{tag}-x86_64-pc-windows-msvc.zip")}
     InstallerSha256: {hashes["win_x64"].upper()}
 ManifestType: installer
 ManifestVersion: {WINGET_MANIFEST_VERSION}
@@ -169,7 +173,7 @@ PackageLocale: en-US
 Publisher: {PUBLISHER}
 PublisherUrl: {REPOSITORY_URL}
 PublisherSupportUrl: {REPOSITORY_URL}/issues
-PackageName: Keres
+PackageName: Keres CLI
 PackageUrl: {REPOSITORY_URL}
 License: {LICENSE}
 LicenseUrl: {LICENSE_URL}
@@ -185,9 +189,9 @@ ManifestVersion: {WINGET_MANIFEST_VERSION}
 """
 
     return {
-        "Keres.Keres.yaml": version_manifest,
-        "Keres.Keres.installer.yaml": installer_manifest,
-        "Keres.Keres.locale.en-US.yaml": locale_manifest,
+        f"{PACKAGE_ID}.yaml": version_manifest,
+        f"{PACKAGE_ID}.installer.yaml": installer_manifest,
+        f"{PACKAGE_ID}.locale.en-US.yaml": locale_manifest,
     }
 
 
@@ -244,10 +248,10 @@ def main() -> int:
     for directory in (formula_dir, scoop_dir, winget_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    (formula_dir / "keres.rb").write_text(
+    (formula_dir / "keres-cli.rb").write_text(
         render_formula(version, tag, hashes, names), encoding="utf-8"
     )
-    (scoop_dir / "keres.json").write_text(
+    (scoop_dir / "keres-cli.json").write_text(
         json.dumps(render_scoop(version, tag, hashes), indent=2) + "\n", encoding="utf-8"
     )
     for filename, content in render_winget(version, tag, hashes).items():

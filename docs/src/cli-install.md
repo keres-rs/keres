@@ -18,16 +18,16 @@ larger and slower.
 Homebrew covers macOS and Linux:
 
 ```console
-$ brew install Keres-rs/keres/keres
+$ brew install Keres-rs/keres/keres-cli
 ```
 
 Scoop and winget cover Windows:
 
 ```console
 $ scoop bucket add keres https://github.com/Keres-rs/scoop-keres
-$ scoop install keres
+$ scoop install keres-cli
 
-$ winget install --id Keres.Keres
+$ winget install --id Keres-rs.keres-cli
 ```
 
 These channels pin the SHA-256 of the release archive, so the package manager

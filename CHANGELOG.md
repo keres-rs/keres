@@ -4,6 +4,16 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Package and release names now distinguish the parts. The CLI ships as
+  `keres-cli` (Homebrew formula, Scoop manifest, winget package
+  `Keres-rs.keres-cli`, and archives `keres-cli-v<version>-<target>.*`) and the
+  GUI as `keres-desktop`. The bare name `keres` is reserved for the library
+  crate. The installed command is still `keres`.
+
 ## [0.8.1] - 2026-12-09
 
 ### Added

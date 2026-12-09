@@ -176,7 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          archive="keres-${RELEASE_TAG}-${TARGET}.tar.gz"
+          archive="keres-cli-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar -C "target/${TARGET}/release" -czf "dist/${archive}" keres
           ( cd dist && sha256sum "${archive}" > "${archive}.sha256" )
 
@@ -187,7 +187,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $archive = "keres-$env:RELEASE_TAG-$env:TARGET.zip"
+          $archive = "keres-cli-$env:RELEASE_TAG-$env:TARGET.zip"
           Compress-Archive -Path "target/$env:TARGET/release/keres.exe" -DestinationPath "dist/$archive"
           $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
           "$hash  $archive" | Set-Content "dist/$archive.sha256"
@@ -408,22 +408,27 @@ jobs:
           set -euo pipefail
 
           publish() {
-            local dir="$1" dest="$2" src="$3" label="$4"
+            local dir="$1" dest="$2" src="$3" label="$4" legacy="${5:-}"
             if [ ! -d "$dir/.git" ]; then
               echo "::warning::$label is unavailable (create the repository, then re-run this job); skipping"
               return 0
             fi
             install -D -m 0644 "$src" "$dir/$dest"
+            # Drop the legacy bare-name manifest from the previous scheme.
+            if [ -n "$legacy" ] && [ -e "$dir/$legacy" ]; then
+              git -C "$dir" rm -q --ignore-unmatch -- "$legacy"
+              rm -f "$dir/$legacy"
+            fi
             git -C "$dir" config user.name "keres-release-bot"
             git -C "$dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$dir" add "$dest"
+            git -C "$dir" add -- "$dest"
             if git -C "$dir" diff --cached --quiet; then
               echo "$label is already up to date"
               return 0
             fi
-            git -C "$dir" commit -m "$label: keres $TAG"
+            git -C "$dir" commit -m "$label: keres-cli $TAG"
             git -C "$dir" push
           }
 
-          publish channels/homebrew "Formula/keres.rb" "out/Formula/keres.rb" "homebrew-keres"
-          publish channels/scoop "bucket/keres.json" "out/scoop/keres.json" "scoop-keres"
+          publish channels/homebrew "Formula/keres-cli.rb" "out/Formula/keres-cli.rb" "homebrew-keres" "Formula/keres.rb"
+          publish channels/scoop "bucket/keres-cli.json" "out/scoop/keres-cli.json" "scoop-keres" "bucket/keres.json"

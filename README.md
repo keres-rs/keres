@@ -77,12 +77,12 @@ it pins the release archive's SHA-256, so the download is verified without OS
 code signing:
 
 ```console
-$ brew install Keres-rs/keres/keres          # macOS and Linux
+$ brew install Keres-rs/keres/keres-cli      # macOS and Linux
 
 $ scoop bucket add keres https://github.com/Keres-rs/scoop-keres
-$ scoop install keres                        # Windows
+$ scoop install keres-cli                    # Windows
 
-$ winget install --id Keres.Keres            # Windows
+$ winget install --id Keres-rs.keres-cli     # Windows
 ```
 
 Or build it from source with any Rust toolchain:
