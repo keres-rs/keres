@@ -47,7 +47,7 @@ DESCRIPTION = (
 )
 PUBLISHER = "Keres-rs"
 PACKAGE_ID = "Keres-rs.keres-cli"
-WINGET_MANIFEST_VERSION = "1.6.0"
+WINGET_MANIFEST_VERSION = "1.28.0"
 
 
 def sha256(path: Path) -> str:
