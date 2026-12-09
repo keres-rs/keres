@@ -25,6 +25,21 @@ compatibility contract.
 The app is focused on storage. The generic symmetric, hash, key, and sign
 pages were removed so the vault, password store, and file containers lead.
 
+## Install (Linux)
+
+Every release attaches a `keres-desktop-<version>-x86_64.AppImage`. Download it,
+make it executable, and run it:
+
+```console
+$ chmod +x keres-desktop-*.AppImage
+$ ./keres-desktop-*.AppImage
+```
+
+The AppImage bundles the GUI and its non-driver libraries; it uses the host's
+GPU drivers. It is not code-signed, so verify it against the release
+`SHA256SUMS` (see [Verifying a release](./release.md#verifying-a-release))
+before running it. macOS and Windows builds are currently tarball/zip only.
+
 ## Build and run
 
 ```console

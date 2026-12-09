@@ -15,12 +15,14 @@ readme = "README.md"
 exclude = [
     ".envrc",
     ".github",
+    "assets",
     "deny.toml",
     "docs",
     "flake.lock",
     "flake.nix",
     "fuzz",
     "keres-cli",
+    "packaging",
 ]
 
 [lib]

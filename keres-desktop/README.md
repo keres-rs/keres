@@ -8,7 +8,7 @@ The GUI lives in its own Cargo workspace and is excluded from the library
 workspace, so `cargo test --workspace` in the repository root stays fast and
 portable.
 
-![Keres Desktop Preview](keres-desktop-preview.png)
+![Keres Desktop Preview](https://raw.githubusercontent.com/Keres-rs/keres/main/assets/keres-desktop-preview.png)
 
 ## What it demonstrates
 
@@ -30,6 +30,28 @@ The app is deliberately focused on storage. The earlier generic tools
 (symmetric envelopes, hashing, key generation, and signing) were removed so
 the vault, password store, and file containers lead the experience and the
 dependency tree stays small.
+
+## Install (Linux AppImage)
+
+Releases attach a `keres-desktop-<version>-x86_64.AppImage`:
+
+```console
+$ chmod +x keres-desktop-*.AppImage
+$ ./keres-desktop-*.AppImage
+```
+
+The AppImage is unsigned; verify it against the release `SHA256SUMS`. To build
+one locally (needs `linuxdeploy` and `appimagetool` on `PATH`):
+
+```console
+$ cargo build --release --manifest-path keres-desktop/Cargo.toml
+$ KERES_DESKTOP_BINARY=keres-desktop/target/release/keres-desktop \
+    keres-desktop/packaging/build-appimage.sh dist
+```
+
+The icon is exported from `../assets/keres.svg`;
+`packaging/keres-desktop.png` is the committed export so the build does not
+need Inkscape.
 
 ## Build and run
 

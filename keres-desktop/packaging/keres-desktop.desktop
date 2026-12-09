@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keres Desktop
+GenericName=Encrypted Vault
+Comment=Local-first encrypted vaults, password store, and file containers
+Exec=keres-desktop
+Icon=keres-desktop
+Terminal=false
+Categories=Utility;Security;
+Keywords=encryption;vault;password;security;
+StartupWMClass=keres-desktop

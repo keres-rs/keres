@@ -153,6 +153,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
@@ -199,6 +201,35 @@ jobs:
         with:
           name: binaries-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
+
+  packaging:
+    name: Generate package manifests
+    needs: [verify, binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+
+      # Embeds the SHA-256 of each CLI archive in the Homebrew, Scoop, and
+      # winget manifests. The package managers verify the download against
+      # these hashes, which is the trust mechanism in place of OS code signing.
+      - name: Render manifests
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: python3 packaging/render.py --version "$VERSION" --dist dist --out out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packaging
+          path: out/
           if-no-files-found: error
 
   desktop-binaries:
@@ -250,6 +281,28 @@ jobs:
           tar -C "keres-desktop/target/${TARGET}/release" -czf "dist/${archive}" keres-desktop
           ( cd dist && sha256sum "${archive}" > "${archive}.sha256" )
 
+      # GUI AppImage (Linux only). Best-effort for now: the tarball above is
+      # still a usable artifact, so a packaging failure must not block a
+      # release while this path is being validated.
+      - name: Build AppImage (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        env:
+          VERSION: ${{ env.RELEASE_TAG }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/appimage-tools"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/linuxdeploy" \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o "$tools/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$tools/linuxdeploy" "$tools/appimagetool"
+          export PATH="$tools:$PATH"
+          KERES_DESKTOP_BINARY="$PWD/keres-desktop/target/${{ matrix.target }}/release/keres-desktop" \
+            keres-desktop/packaging/build-appimage.sh dist
+
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -281,9 +334,96 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # One checksum file covering every attached archive, so a user can
+      # verify a release with a single download instead of matching per-file
+      # .sha256 sidecars.
+      - name: Aggregate checksums
+        run: |
+          cd dist
+          shopt -s nullglob
+          files=(*.tar.gz *.zip *.AppImage)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no release archives to checksum" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: dist/*
+
+  # Optional: push the rendered Homebrew and Scoop manifests into their
+  # channel repositories so nobody copies files by hand. Without a
+  # PACKAGING_TOKEN secret this reports a notice and does nothing. A failure
+  # here never fails the release, because the crates, archives, and GitHub
+  # release are already published by the jobs above.
+  publish-manifests:
+    name: Publish package manifests
+    needs: [verify, packaging, github-release]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PACKAGING_TOKEN: ${{ secrets.PACKAGING_TOKEN }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check for PACKAGING_TOKEN
+        if: env.PACKAGING_TOKEN == ''
+        run: |
+          echo "::notice::PACKAGING_TOKEN is not set; skipping homebrew-keres and scoop-keres updates."
+
+      - uses: actions/download-artifact@v8
+        if: env.PACKAGING_TOKEN != ''
+        with:
+          name: packaging
+          path: out
+
+      # A missing channel repository is a warning, not a release failure, so
+      # the checkout is allowed to fail and the publish step skips it.
+      - name: Check out homebrew-keres
+        if: env.PACKAGING_TOKEN != ''
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          repository: Keres-rs/homebrew-keres
+          token: ${{ secrets.PACKAGING_TOKEN }}
+          path: channels/homebrew
+
+      - name: Check out scoop-keres
+        if: env.PACKAGING_TOKEN != ''
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          repository: Keres-rs/scoop-keres
+          token: ${{ secrets.PACKAGING_TOKEN }}
+          path: channels/scoop
+
+      - name: Publish manifests
+        if: env.PACKAGING_TOKEN != ''
+        run: |
+          set -euo pipefail
+
+          publish() {
+            local dir="$1" dest="$2" src="$3" label="$4"
+            if [ ! -d "$dir/.git" ]; then
+              echo "::warning::$label is unavailable (create the repository, then re-run this job); skipping"
+              return 0
+            fi
+            install -D -m 0644 "$src" "$dir/$dest"
+            git -C "$dir" config user.name "keres-release-bot"
+            git -C "$dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$dir" add "$dest"
+            if git -C "$dir" diff --cached --quiet; then
+              echo "$label is already up to date"
+              return 0
+            fi
+            git -C "$dir" commit -m "$label: keres $TAG"
+            git -C "$dir" push
+          }
+
+          publish channels/homebrew "Formula/keres.rb" "out/Formula/keres.rb" "homebrew-keres"
+          publish channels/scoop "bucket/keres.json" "out/scoop/keres.json" "scoop-keres"

@@ -58,14 +58,98 @@ and creates the GitHub release.
 3. Publishes `keres`, waits for the crate to appear on crates.io, then
    publishes `keres-cli`.
 4. Builds the CLI for Linux (`x86_64-unknown-linux-gnu`), macOS
-   (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`).
+   (`aarch64-apple-darwin` and `x86_64-apple-darwin`), and Windows
+   (`x86_64-pc-windows-msvc`).
 5. Packages each binary with a SHA-256 checksum and build-provenance
    attestation.
-6. Creates the GitHub release and attaches the archives and checksums.
+6. Renders Homebrew, Scoop, and winget manifests from the archives, embedding
+   each archive's SHA-256 (see `packaging/`).
+7. Creates the GitHub release with the archives, per-file checksums, an
+   aggregate `SHA256SUMS`, the desktop archives, and a Linux GUI AppImage.
+8. Pushes the rendered Homebrew and Scoop manifests into their channel
+   repositories when `PACKAGING_TOKEN` is configured (see
+   [Package channels](#package-channels)).
 
 The publish step is idempotent: a version already present on crates.io is
 skipped, so a failed release can be re-run from the same tag. The CLI publish
 retries while the registry index catches up.
+
+## Package channels
+
+The `packaging` job renders the manifests and uploads them as the `packaging`
+workflow artifact; the `out/` directory does not exist in the repository.
+`packaging/render.py` embeds each archive's SHA-256, so the channels verify the
+download without an OS code-signing certificate.
+
+The `publish-manifests` job then pushes the rendered files into the channel
+repositories:
+
+- `Keres-rs/homebrew-keres`: `Formula/keres.rb`
+- `Keres-rs/scoop-keres`: `bucket/keres.json`
+
+That job is optional. It only runs when the `PACKAGING_TOKEN` secret is set, it
+skips a channel repository that does not exist yet, and it is marked
+`continue-on-error`, so a packaging problem can never fail a release. A
+manifest that would not change is left untouched.
+
+winget is not automatic. Its manifests live in `microsoft/winget-pkgs`, so a
+maintainer submits a pull request: download the `packaging` artifact from the
+release run and add the three `out/winget/*.yaml` files under
+`manifests/k/Keres/Keres/<version>/`.
+
+To render by hand instead of using the artifact:
+
+```console
+$ python3 packaging/render.py --version <version> --dist dist --out out
+```
+
+`--dist` must contain the release archives. Add `--allow-missing` only when
+rendering an older release that predates a target; the Windows archive is
+always required.
+
+### One-time channel setup
+
+1. Create the public repositories `Keres-rs/homebrew-keres` and
+   `Keres-rs/scoop-keres`.
+2. Create a fine-grained personal access token with **Contents: Read and
+   write** on both repositories and add it to this repository as the
+   `PACKAGING_TOKEN` Actions secret. Without the secret the release skips
+   channel publishing.
+
+Once a channel is published:
+
+```console
+$ brew install Keres-rs/keres/keres          # macOS and Linux
+$ scoop bucket add keres https://github.com/Keres-rs/scoop-keres
+$ scoop install keres                        # Windows
+$ winget install --id Keres.Keres            # Windows
+```
+
+These channels pin the release archive's SHA-256, so they verify the download
+without an OS code-signing certificate.
+
+## Verifying a release
+
+Every release attaches `SHA256SUMS`, which covers all CLI and desktop archives.
+Download the archive and `SHA256SUMS` into the same directory, then:
+
+```console
+$ sha256sum --check --ignore-missing SHA256SUMS
+```
+
+On macOS use `shasum -a 256 --check --ignore-missing SHA256SUMS`.
+
+The archives also carry GitHub build-provenance attestations. With the GitHub
+CLI installed:
+
+```console
+$ gh attestation verify keres-v0.8.0-x86_64-unknown-linux-gnu.tar.gz \
+    --repo Keres-rs/keres
+```
+
+An attestation binds the archive to the workflow run and commit that produced
+it. A package-manager install already verifies the pinned hash, so this is
+mainly for people downloading an archive directly.
 
 ## One-time repository setup
 

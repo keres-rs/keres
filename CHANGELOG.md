@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Package-manager distribution for the CLI. The release workflow renders
+  Homebrew, Scoop, and winget manifests with each archive's SHA-256, publishes
+  an aggregate `SHA256SUMS`, and builds an Intel macOS CLI archive alongside
+  the Apple Silicon one. When a `PACKAGING_TOKEN` secret is configured it also
+  pushes the Homebrew formula and Scoop manifest into their channel
+  repositories. The package manager's pinned hash is the trust anchor, so no OS
+  code signing is required. See `packaging/render.py` and
+  [Verifying a release](https://keres-rs.github.io/release.html#verifying-a-release).
+- Linux AppImage for the desktop client
+  (`keres-desktop-<version>-x86_64.AppImage`). The release workflow builds it
+  from the GUI binary with `assets/keres.svg` as the icon and a checked-in
+  `.desktop` entry. It is unsigned, so it is verified through the release
+  `SHA256SUMS`.
 - Crash-injection test matrix (`tests/crash.rs`, `fault-injection` feature). It
   replays add, replace, remove, rename, batch, directory add, and compaction in
   a child process that calls `abort()` at every durable checkpoint, then

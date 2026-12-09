@@ -5,3 +5,8 @@ result/
 docs/book/
 .direnv/
 .DS_Store
+
+# Python bytecode and rendered manifests from packaging/render.py
+__pycache__/
+*.pyc
+/out/

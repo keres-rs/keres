@@ -61,6 +61,28 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+  packaging:
+    name: Package manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Render with placeholder archives so a broken manifest generator fails
+      # in review, not during a release.
+      - name: Render manifests
+        run: |
+          mkdir -p "$RUNNER_TEMP/kdist"
+          for name in \
+            keres-v0.0.0-x86_64-unknown-linux-gnu.tar.gz \
+            keres-v0.0.0-aarch64-apple-darwin.tar.gz \
+            keres-v0.0.0-x86_64-apple-darwin.tar.gz \
+            keres-v0.0.0-x86_64-pc-windows-msvc.zip; do
+            printf 'placeholder' > "$RUNNER_TEMP/kdist/$name"
+          done
+          python3 packaging/render.py \
+            --version 0.0.0 \
+            --dist "$RUNNER_TEMP/kdist" \
+            --out "$RUNNER_TEMP/kout"
+
   docs:
     runs-on: ubuntu-latest
     steps:

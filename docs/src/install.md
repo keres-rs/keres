@@ -12,6 +12,16 @@ Keres has two installable parts and a few optional extras:
 The library and CLI do not depend on each other at runtime. Install only what
 you need.
 
+The quickest CLI installs use a package manager, which verifies the release
+archive's SHA-256 for you:
+
+```console
+$ brew install Keres-rs/keres/keres          # macOS and Linux
+$ scoop bucket add keres https://github.com/Keres-rs/scoop-keres
+$ scoop install keres                        # Windows
+$ winget install --id Keres.Keres            # Windows
+```
+
 ## Platform support
 
 Keres targets the stable Rust toolchain and supports:
