@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::Key;
 use crate::error::{Error, Result};
+use crate::faults;
 use crate::fsutil;
 use crate::padding::Padding;
 use crate::vault::index_log;
@@ -157,17 +158,21 @@ pub(crate) fn run(
     // Commit point. From here on, recovery can finish the swap without the
     // old master (and therefore without the old password).
     fsutil::atomic_write(&journal_path(vault_dir), &journal_json)?;
+    faults::hit();
 
     std::fs::rename(next_manifest_path(vault_dir), manifest::path(vault_dir))?;
+    faults::hit();
     fsutil::sync_dir(&vault_dir.join("d"));
 
     fsutil::atomic_write(&vault_dir.join("vault.config"), config_json.as_bytes())?;
     report.recovery_kit_removed = recovery::exists(vault_dir);
     recovery::remove(vault_dir)?;
+    faults::hit();
 
     // The index log was encrypted under the old master and extends the old
     // snapshot; the new snapshot replaces both.
     index_log::remove_all(vault_dir)?;
+    faults::hit();
 
     // Old blobs are unreachable under the new master. Best-effort cleanup; the
     // journal still lists them, so recovery retries after a crash. Anything

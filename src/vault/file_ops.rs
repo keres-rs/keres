@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::container::{self, KeyDerivation, PayloadType};
 use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
+use crate::faults;
 use crate::padding::Padding;
 use crate::vault::manifest::EntryMetadata;
 
@@ -115,7 +116,9 @@ pub(crate) fn write_entry_from_reader(
     let tmp = crate::fsutil::sibling_temp_path(&target);
     let outcome = (|| -> Result<(String, u64)> {
         let mut hasher = Sha256::new();
+        faults::hit();
         let mut out_file = crate::fsutil::create_private_file(&tmp)?;
+        faults::hit();
         let written = {
             let mut w = BufWriter::new(&mut out_file);
             let written = {
@@ -142,13 +145,17 @@ pub(crate) fn write_entry_from_reader(
             w.flush()?;
             written
         };
+        faults::hit();
         out_file.sync_all()?;
+        faults::hit();
         drop(out_file);
 
         std::fs::rename(&tmp, &target)?;
+        faults::hit();
         if let Some(parent) = target.parent() {
             crate::fsutil::sync_dir(parent);
         }
+        faults::hit();
         Ok((format!("{:x}", hasher.finalize()), written))
     })();
 
@@ -253,6 +260,7 @@ pub(crate) fn read_entry_checked(
 pub(crate) fn remove_blob(vault_dir: &Path, master: &Key, entry_id: &str) -> Result<()> {
     let path = blob_path(vault_dir, master, entry_id);
     crate::fsutil::remove_file_if_exists(&path)?;
+    faults::hit();
     if let Some(parent) = path.parent() {
         // Only succeeds when empty; races with concurrent adds are benign.
         let _ = std::fs::remove_dir(parent);

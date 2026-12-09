@@ -28,6 +28,7 @@
 - [Security model](./security.md)
 - [Performance](./performance.md)
 - [Format test vectors](./test-vectors.md)
+- [Crash safety](./crash-safety.md)
 - [Troubleshooting](./troubleshooting.md)
 
 # Project

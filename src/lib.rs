@@ -116,6 +116,12 @@ pub(crate) mod container;
 pub mod crypto;
 /// Error types.
 pub mod error;
+/// Crash-point instrumentation (inert unless `fault-injection` is enabled).
+mod faults;
+/// Test-only controls for the crash-safety harness.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub use faults::fault_injection;
 mod fsutil;
 /// Hidden entrance points for the fuzz targets in `fuzz/`.
 #[doc(hidden)]

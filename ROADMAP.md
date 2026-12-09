@@ -27,7 +27,9 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
 ## Operational hardening
 
 - Group commit for concurrent vault writers.
-- Crash-injection tests for rotation, compaction, and migration.
+- Extend the crash-injection matrix to rotation, migration, and recovery
+  (add, replace, remove, rename, batch, directory add, and compaction are
+  already covered).
 - Cross-platform filesystem coverage, including behavior on network and
   FUSE filesystems.
 - Optional timing and mutation-count coarsening for the index log.

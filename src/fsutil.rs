@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use crate::faults;
 use crate::{crypto, error::Error};
 
 /// Builds a unique temp path next to `target` (same directory, so `rename`
@@ -64,14 +65,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = sibling_temp_path(path);
 
     let write_result = (|| -> Result<()> {
+        faults::hit();
         let mut f = create_private_file(&tmp)?;
+        faults::hit();
         f.write_all(bytes)?;
+        faults::hit();
         f.sync_all()?;
+        faults::hit();
         drop(f);
         // `rename` replaces an existing destination on Unix and Windows
         // (Windows uses MoveFileEx with MOVEFILE_REPLACE_EXISTING), so the
         // old file is never deleted ahead of the new one.
         fs::rename(&tmp, path)?;
+        faults::hit();
         Ok(())
     })();
 
@@ -80,6 +86,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     } else {
         sync_dir(path.parent().expect("checked above"));
     }
+    faults::hit();
     write_result
 }
 
@@ -147,6 +154,7 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
 
 /// Removes a file if it exists; missing files are not an error here.
 pub(crate) fn remove_file_if_exists(path: &PathBuf) -> Result<()> {
+    faults::hit();
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

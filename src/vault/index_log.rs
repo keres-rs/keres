@@ -47,6 +47,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
+use crate::faults;
 use crate::fsutil;
 use crate::vault::manifest;
 
@@ -346,7 +347,9 @@ pub(crate) fn append(
             let info = info.clone();
             if file_len > info.valid_len {
                 // Discard a torn final record left by a crash.
+                faults::hit();
                 file.set_len(info.valid_len)?;
+                faults::hit();
                 file.sync_data()?;
             }
             (file, info)
@@ -392,8 +395,11 @@ pub(crate) fn append(
     record.extend_from_slice(plaintext.as_slice());
 
     file.seek(SeekFrom::Start(info.valid_len))?;
+    faults::hit();
     file.write_all(&record)?;
+    faults::hit();
     file.sync_data()?;
+    faults::hit();
 
     info.next_index += 1;
     info.valid_len += record.len() as u64;
@@ -421,15 +427,19 @@ pub(crate) fn compact(vault_dir: &Path, snapshot: &[u8], generation: u64) -> Res
 
     // Commit point: from here the snapshot/log pair is authoritative.
     fsutil::atomic_write(&compact_path(vault_dir), &json)?;
+    faults::hit();
 
     fs::rename(next_snapshot_path(vault_dir), manifest::path(vault_dir))?;
+    faults::hit();
     fsutil::sync_dir(&vault_dir.join("d"));
 
     fsutil::remove_file_if_exists(&log_path(vault_dir))?;
     fs::rename(next_log_path(vault_dir), log_path(vault_dir))?;
+    faults::hit();
     fsutil::sync_dir(&vault_dir.join("d"));
 
     fsutil::remove_file_if_exists(&compact_path(vault_dir))?;
+    faults::hit();
     Ok(())
 }
 

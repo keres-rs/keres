@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Crash-injection test matrix (`tests/crash.rs`, `fault-injection` feature). It
+  replays add, replace, remove, rename, batch, directory add, and compaction in
+  a child process that calls `abort()` at every durable checkpoint, then
+  reopens the vault and verifies the index, blob authenticity, and untouched
+  data. CI runs it as a dedicated job; see the new
+  [Crash safety](https://keres-rs.github.io/crash-safety.html) chapter.
+- Deterministic property-style tests for chunk-boundary round trips,
+  byte-flip and truncation rejection, and randomized vault mutation sequences
+  checked against an in-memory model.
 - In-memory vault access: `Vault::add_from_reader`,
   `Vault::replace_from_reader`, and `Vault::extract_to_writer` store and read
   entries from any `std::io::Read`/`std::io::Write` without temporary files.
@@ -34,6 +43,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The production dependency graph no longer includes `walkdir`. Directory adds
+  and orphan pruning use an internal ordered, symlink-safe `std::fs::read_dir`
+  walker that preserves the previous parents-before-children and sorted-sibling
+  behaviour. `walkdir` remains only as a transitive dev-dependency of
+  `criterion`.
 - The crate is now positioned as an embedded storage engine for Rust
   applications. The CLI is documented as the reference implementation.
 - The crate-level and `Vault` quick-start examples no longer call `unlock`

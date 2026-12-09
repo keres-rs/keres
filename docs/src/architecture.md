@@ -545,6 +545,12 @@ state.
   swap. An interrupted run promotes or discards the staged pair on the next
   lock acquisition; staged files without a journal are deleted.
 
+These claims are exercised by a crash-injection matrix that aborts a child
+process at every durable checkpoint of add, replace, remove, rename, batch,
+directory add, and compaction, then reopens the vault and verifies it. See
+[Crash safety](./crash-safety.md) for the method, the covered scenarios, and
+the remaining gaps.
+
 ## Memory hygiene
 
 - Every key is `Key(Zeroizing<[u8; 32]>)`; plaintext buffers that contain

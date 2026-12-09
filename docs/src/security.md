@@ -172,6 +172,11 @@ can reach disk.
   `LockFileEx` on Windows). Writers lock exclusively, readers share the lock,
   and contention returns `Error::VaultBusy`.
 
+The single-writer durability claims are exercised by a crash-injection matrix
+that aborts a child process at every durable checkpoint and reopens the vault;
+see [Crash safety](./crash-safety.md). It does not model filesystem write
+reordering, concurrent writers, or platform-specific fsync behaviour.
+
 The lock coordinates well-behaved processes; it is not a security boundary.
 
 ## Metadata leakage

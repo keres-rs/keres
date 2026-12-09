@@ -12,6 +12,7 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::container::{self, KeyDerivation, PayloadType};
+use crate::faults;
 use crate::kdf::KdfParams;
 use crate::padding::Padding;
 
@@ -190,8 +191,10 @@ pub fn encrypt_file_with_options(
         drop(out_file);
 
         std::fs::rename(&tmp_path, &output_path)?;
+        faults::hit();
         crate::fsutil::restrict_perms(&output_path);
         crate::fsutil::sync_dir(output_path.parent().unwrap_or_else(|| Path::new(".")));
+        faults::hit();
         Ok(())
     })();
 
@@ -236,7 +239,9 @@ pub fn decrypt_file(password: &str, input: &Path, output: &Path) -> Result<Strin
         let name = trailer.name.ok_or(Error::MalformedPayload)?;
 
         std::fs::rename(&tmp_path, output)?;
+        faults::hit();
         crate::fsutil::sync_dir(output.parent().unwrap_or_else(|| Path::new(".")));
+        faults::hit();
         Ok(name)
     })();
 

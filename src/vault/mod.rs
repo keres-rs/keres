@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
+use crate::faults;
 use crate::kdf::KdfParams;
 use crate::sanitize;
 
@@ -48,6 +49,7 @@ pub(crate) mod manifest;
 pub(crate) mod migrate;
 pub(crate) mod recovery;
 pub(crate) mod rotation;
+pub(crate) mod walk;
 
 pub use keystore::KeyslotInfo;
 pub use migrate::MigrationReport;
@@ -1687,20 +1689,24 @@ impl Vault {
             .collect();
 
         let mut removed = 0usize;
-        for entry in walkdir::WalkDir::new(&data_dir).min_depth(1) {
-            let entry = entry.map_err(|_| Error::InvalidVault)?;
-            if !entry.file_type().is_file() {
+        for entry in walk::walk(&data_dir).map_err(|_| Error::InvalidVault)? {
+            if !entry.is_file {
                 continue;
             }
-            let path = entry.path();
-            if path == manifest_file.as_path() || referenced.contains(path) {
+            let path = &entry.path;
+            if path == &manifest_file || referenced.contains(path) {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
             if !name.ends_with(".enc") && !name.contains(".tmp-") {
                 continue;
             }
+            faults::hit();
             fs::remove_file(path)?;
+            faults::hit();
             removed += 1;
         }
 
@@ -1737,13 +1743,8 @@ fn add_directory_tree(
     all: &mut ManifestMap,
     padding: crate::padding::Padding,
 ) -> Result<Vec<String>> {
-    use walkdir::WalkDir;
-
-    let entries: Vec<_> = WalkDir::new(source_root)
-        .sort_by_file_name()
-        .into_iter()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| Error::invalid_name(source_root.display()))?;
+    let entries =
+        walk::walk(source_root).map_err(|_| Error::invalid_name(source_root.display()))?;
 
     // Pre-flight every destination before writing a blob. A collision deep in
     // the tree must fail the whole add rather than silently overwrite an
@@ -1752,11 +1753,10 @@ fn add_directory_tree(
     let mut seen = std::collections::HashSet::new();
     seen.insert(vault_name.to_string());
     for entry in &entries {
-        let ft = entry.file_type();
-        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+        if entry.is_symlink || (!entry.is_dir && !entry.is_file) {
             continue;
         }
-        let rel = relative_entry_name(entry.path(), source_root)?;
+        let rel = relative_entry_name(&entry.path, source_root)?;
         if rel.is_empty() {
             continue;
         }
@@ -1767,8 +1767,8 @@ fn add_directory_tree(
         }
         planned.push((
             full,
-            ft.is_dir(),
-            ft.is_file().then(|| entry.path().to_path_buf()),
+            entry.is_dir,
+            entry.is_file.then(|| entry.path.clone()),
         ));
     }
 
@@ -1961,8 +1961,11 @@ fn stream_blob_to_file(
             w.flush()?;
             w.get_ref().sync_all()?;
         }
+        faults::hit();
         fs::rename(&tmp, target)?;
+        faults::hit();
         crate::fsutil::sync_dir(target.parent().unwrap_or_else(|| Path::new(".")));
+        faults::hit();
         Ok(())
     })();
 

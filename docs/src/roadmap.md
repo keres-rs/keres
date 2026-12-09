@@ -7,16 +7,13 @@ the work that is finished; completed changes are recorded in
 Anything that weakens an authenticated property will not be accepted for
 compatibility or convenience.
 
-## 0.7.x follow-ups
+## 0.8.x follow-ups
 
 - **Group commit.** Coalesce concurrent writers into one durable index batch
   so a busy vault pays for one `sync_data` per group instead of per mutation.
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of
   scope.
-- **Dependency slimming.** Remove `walkdir` from the production dependency
-  graph by replacing the directory walk with a small `std::fs::read_dir`
-  implementation that preserves ordering and symlink behavior.
 - **Rollback detection.** Investigate a MAC'd monotonically increasing
   generation stored outside the vault directory. Without trusted external
   state this improves detection, not prevention.
@@ -43,9 +40,9 @@ compatibility or convenience.
   is the 1.0 review. Until then, minor releases may change APIs.
 - **Format freeze.** Declare the current envelope, config, and manifest
   versions stable and document the long-term compatibility promise.
-- **Operational hardening.** More crash-injection testing, cross-platform
-  filesystem tests, and recovery drills for interrupted rotation,
-  compaction, and migration.
+- **Operational hardening.** The single-writer crash-injection matrix covers
+  add, replace, remove, rename, batch, directory add, and compaction. Extend it
+  to rotation, migration, recovery, and cross-platform filesystem runs.
 
 ## Explicitly out of scope
 
