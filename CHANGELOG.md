@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-11
+
 ### Added
 
 - Crash-injection coverage for deep rotation, recovery kits, and the v2 → v3
@@ -20,6 +22,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   successful mutation still returns only after its record is durable.
   Compaction, rotation, and migration flush pending records before replacing
   or deleting the log.
+
+### Changed
+
+- A mutation may become visible to a concurrent reader before its writer
+  returns. A failed mutation should be treated as "may have applied": its
+  record can still reach disk on a later barrier or writeback.
+- `EntryReader` holds a shared vault lock for its lifetime, so a reader that is
+  kept open across writes can make other writers see `Error::VaultBusy`.
 
 ## [0.8.2] - 2026-12-09
 
