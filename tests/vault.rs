@@ -1,5 +1,6 @@
 //! Vault integration tests.
 
+use std::io::Read;
 use std::path::Path;
 
 use fs4::FileExt;
@@ -1038,4 +1039,89 @@ fn custom_kdf_parameters_round_trip() {
         .extract_to_writer("note.txt", &mut restored)
         .unwrap();
     assert_eq!(restored, b"custom kdf");
+}
+
+/// Returns the single entry blob under `d/`, ignoring the manifest.
+fn only_blob(vault: &Vault) -> std::path::PathBuf {
+    fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".enc") && n != ".manifest.enc")
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut blobs = Vec::new();
+    collect(&vault.path().join("d"), &mut blobs);
+    assert_eq!(blobs.len(), 1, "expected exactly one entry blob");
+    blobs.pop().unwrap()
+}
+
+#[test]
+fn open_reader_streams_across_chunks() {
+    let (dir, mut v) = make_vault("readerstream");
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let src = dir.path().join("payload.bin");
+    std::fs::write(&src, &payload).unwrap();
+    v.add(&src, Some("payload.bin")).unwrap();
+
+    let mut reader = v.open_reader("payload.bin").unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = reader.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn open_reader_reports_a_tampered_blob_instead_of_eof() {
+    let (dir, mut v) = make_vault("readertamper");
+    let src = dir.path().join("target.bin");
+    std::fs::write(&src, b"authenticated payload").unwrap();
+    v.add(&src, Some("target.bin")).unwrap();
+
+    let blob = only_blob(&v);
+    let mut bytes = std::fs::read(&blob).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&blob, bytes).unwrap();
+
+    let mut reader = v.open_reader("target.bin").unwrap();
+    let mut out = Vec::new();
+    assert!(
+        reader.read_to_end(&mut out).is_err(),
+        "tampered blob was reported as a clean EOF"
+    );
+}
+
+#[test]
+fn dropping_a_reader_early_releases_the_producer_and_lock() {
+    let (dir, mut v) = make_vault("readerdrop");
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
+    let src = dir.path().join("large.bin");
+    std::fs::write(&src, &payload).unwrap();
+    v.add(&src, Some("large.bin")).unwrap();
+
+    let mut reader = v.open_reader("large.bin").unwrap();
+    let mut head = [0u8; 16];
+    reader.read_exact(&mut head).unwrap();
+    assert_eq!(&head[..], &payload[..16]);
+    drop(reader);
+
+    // The shared lock is gone, so a writer can proceed immediately.
+    let second = dir.path().join("second.bin");
+    std::fs::write(&second, b"second").unwrap();
+    v.add(&second, Some("second.bin")).unwrap();
 }

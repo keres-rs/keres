@@ -12,6 +12,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   migration. Each operation is replayed through the same abort-at-every-
   checkpoint harness as ordinary mutations; an interrupted migration is
   verified by re-running it, which is the documented recovery path.
+- `Vault::open_reader` and `EntryReader`: a lazy `std::io::Read` handle that
+  decrypts one entry on demand while holding a shared lock, so applications
+  can parse or forward an entry without staging its plaintext first.
 
 ## [0.8.2] - 2026-12-09
 

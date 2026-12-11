@@ -47,12 +47,14 @@ pub(crate) mod keystore;
 pub(crate) mod lock;
 pub(crate) mod manifest;
 pub(crate) mod migrate;
+pub(crate) mod reader;
 pub(crate) mod recovery;
 pub(crate) mod rotation;
 pub(crate) mod walk;
 
 pub use keystore::KeyslotInfo;
 pub use migrate::MigrationReport;
+pub use reader::EntryReader;
 pub use recovery::RecoveryCode;
 pub use rotation::RotationReport;
 
@@ -953,6 +955,50 @@ impl Vault {
         })?;
         writer.flush()?;
         Ok(size)
+    }
+
+    /// Opens a streaming [`std::io::Read`] handle for a vault entry.
+    ///
+    /// This is the pull-based counterpart to [`Vault::extract_to_writer`]:
+    /// plaintext is decrypted on demand, a few chunks at a time, so a parser
+    /// or network response can consume an entry without staging the whole
+    /// plaintext first. The handle keeps a shared vault lock until it is
+    /// dropped, which prevents a concurrent writer from removing the entry
+    /// mid-read.
+    ///
+    /// Each chunk is authenticated before its bytes are yielded. The entry's
+    /// total size and content hash are checked at end-of-stream, so a
+    /// truncated or substituted blob returns an error from the read that would
+    /// otherwise have reported EOF.
+    ///
+    /// Dropping the reader early stops the background producer.
+    ///
+    /// ```no_run
+    /// use std::io::Read;
+    /// use keres::Vault;
+    ///
+    /// let vault = keres::Vault::new("secrets".into());
+    /// let mut reader = vault.open_reader("notes.txt")?;
+    /// let mut text = String::new();
+    /// reader.read_to_string(&mut text)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_reader(&self, name: &str) -> Result<EntryReader> {
+        let master = self.require_unlocked()?;
+        let lock = self.lock_shared()?;
+
+        let all = manifest::load(&self.path, &master)?;
+        let meta = all
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::EntryNotFound(preview(name)))?;
+        if meta.is_directory {
+            return Err(Error::Operation(
+                "cannot open a directory entry as a reader; use extract".into(),
+            ));
+        }
+
+        EntryReader::open(self.path.clone(), lock, master, meta)
     }
 
     /// Renames a top-level file or directory entry without re-encrypting it.

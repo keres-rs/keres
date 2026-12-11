@@ -119,7 +119,7 @@ vault.lock();
 | `add`, `replace`, `add_from_reader`, `replace_from_reader` | yes | Write file entries |
 | `rename`, `remove` | yes | Mutations commit through the index |
 | `add_if`, `replace_if`, `apply_batch` | yes | Conditional or batched mutations |
-| `list`, `extract`, `extract_to_writer`, `padding`, `version` | yes | Read or inspect the index |
+| `list`, `extract`, `extract_to_writer`, `open_reader`, `padding`, `version` | yes | Read or inspect the index |
 | `verify` | either | Takes the password; restores the previous lock state |
 | `change_password`, `rotate`, `erase`, `migrate`, `recover` | no | Authenticate the password/code passed to them |
 | `keyslots` | no | Slot ids are plaintext metadata |
@@ -242,6 +242,30 @@ actual stream is reported as `Error::Operation` and nothing is committed.
 reads, the trailer is verified only after the last chunk, so a caller that
 must not use unverified plaintext should stage the output and discard it on
 error.
+
+When you want to pull plaintext on demand instead of supplying a sink, use
+`open_reader`. It returns an `EntryReader` that implements `std::io::Read` and
+decrypts on a helper thread, buffering only a few chunks:
+
+```rust
+use keres::Vault;
+use std::io::Read;
+
+let vault = Vault::new("myvault".into());
+let mut reader = vault.open_reader("report.pdf")?;
+let mut head = [0u8; 16];
+reader.read_exact(&mut head)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The reader holds a shared vault lock for its lifetime, so a writer cannot
+remove the entry mid-read. Dropping it early stops the background producer and
+releases the lock. As with `extract_to_writer`, the size and content hash are
+checked at end-of-stream: a truncated or substituted blob produces an error
+from the read that would otherwise have returned EOF, not a clean `Ok(0)`.
+A caller that reads only a prefix and then stops will not observe that final
+check, so use `extract_to_writer` when the whole entry must be authenticated
+before use.
 
 ## Batches and conditional writes
 
