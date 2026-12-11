@@ -150,6 +150,57 @@ with `keres verify --prune`.
 Rotation is not retroactive: ciphertext copied by an attacker before the
 rotation remains decryptable with the old key material.
 
+## End-to-end walkthrough: recover, then rotate
+
+The credential operations compose. This walkthrough starts with a vault whose
+`vault.config` was lost, recovers it with the printed kit, then rotates the
+recovered vault under a fresh master key.
+
+```console
+$ keres init personal
+$ keres add personal notes.txt
+$ keres recovery create personal
+Enter vault password:
+Recovery code (store it offline; it will not be shown again):
+  XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+
+# Simulate loss or corruption of the only file that wraps the master key.
+$ rm personal/vault.config
+
+$ keres recovery use personal
+Recovery code:
+New password:
+Confirm new password:
+Vault recovered. The recovery kit was consumed; create a new one if needed.
+
+$ keres verify personal
+All entries verified.
+
+# A fresh master key, not just a fresh wrapping.
+$ keres rotate personal
+Rotate vault 'personal'? Every entry is re-encrypted under a fresh master key;
+1 other keyslot will be revoked and the recovery kit will be deleted; the vault
+is left locked under the new password. [y/N] y
+Current password:
+New password:
+Confirm new password:
+Rotated: re-encrypted 1 entry (18 B).
+Revoked 1 other keyslot.
+
+$ keres list personal
+notes.txt
+
+# Rotation deleted the old kit, so issue a new one for the new key.
+$ keres recovery create personal
+```
+
+After recovery the vault has a single keyslot and no kit; after rotation it has
+a new master key and still no kit. Both steps are crash-safe: if either process
+dies, the next open completes or rolls back the operation using its journal
+(`vault.recovery` is not journaled, but it only ever wraps the current master
+key). The crash-injection matrix in `tests/crash.rs` replays the abort points
+for recovery and rotation.
+
 ## Erasure
 
 `erase` combines removal with rotation. It omits one entry and re-encrypts

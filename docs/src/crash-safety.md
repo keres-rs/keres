@@ -60,6 +60,9 @@ CI runs the same command as the `Crash-injection matrix` job.
 | `batch` | `keep.txt`, `a.txt`, `b.txt` | add + replace + remove in one commit | commit is all-or-nothing |
 | `dir_add` | `keep.txt` | add a two-level tree | tree is fully present or absent; no dangling index records |
 | `set_padding` | `keep.txt` | policy change (forces compaction) | snapshot/log pair is consistent; interrupted compaction recovers |
+| `rotate` | `keep.txt`, `target.txt`, a second keyslot, a recovery kit | deep rotation to a new password | one password opens the vault; every entry verifies; kit and journal reach a consistent state |
+| `recover` | `keep.txt`, `target.txt`, a recovery kit | reset the password with the code | data verifies under the old or the recovered password; the kit is consumed only after the config commit |
+| `migrate` | legacy manifest v2 with `keep.txt`, `target.txt` | v2 → v3 upgrade | if the cut-over was not reached, re-running `migrate` preserves the contents; no mixed index |
 | `add`/`replace`/`remove`/`rename` | — | — | every referenced entry is extracted and compared with its authenticated size and hash |
 
 Verification uses the public API only: `Vault::unlock`, `Vault::verify`,
@@ -72,6 +75,8 @@ Covered:
 
 - every single-step crash in the listed mutation paths, including crashes
   between two renames and between a commit and its cleanup;
+- re-running a migration that crashed before its cut-over, and finishing an
+  interrupted rotation or recovery transition;
 - recovery of interrupted compaction and rotation journals on the next open;
 - torn final log records: replay stops at the last valid record and the next
   append truncates the tail;
