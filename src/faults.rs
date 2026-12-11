@@ -71,4 +71,17 @@ pub mod fault_injection {
     pub fn steps() -> u64 {
         STEPS.load(Ordering::SeqCst)
     }
+
+    /// Seeds a legacy (manifest v2) vault for the crash-safety harness.
+    ///
+    /// Test-only: this writer exists solely so the migration path can be
+    /// replayed through the same abort matrix as ordinary mutations.
+    pub fn seed_legacy_vault(
+        dir: &std::path::Path,
+        password: &str,
+        entries: &[(&str, Option<&[u8]>)],
+        kdf: crate::kdf::KdfParams,
+    ) -> crate::Result<()> {
+        crate::vault::migrate::seed_legacy_vault(dir, password, entries, kdf)
+    }
 }

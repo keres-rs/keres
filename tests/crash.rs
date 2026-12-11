@@ -26,16 +26,23 @@ use std::process::{Command, Output, Stdio};
 use keres::{BatchOp, KdfParams, Padding, Vault, VaultOptions};
 
 const PASSWORD: &str = "crash-test-passphrase";
+const ROTATED_PASSWORD: &str = "crash-rotated-passphrase";
+const RECOVERED_PASSWORD: &str = "crash-recovered-passphrase";
 const WORKER_ENV: &str = "KERES_CRASH_WORKER";
+const RECOVERY_CODE_ENV: &str = "KERES_CRASH_RECOVERY_CODE";
 
 /// Minimum accepted Argon2 cost: the harness derives a key per child, so the
 /// default 64 MiB / 4 passes would dominate the runtime.
-fn fast_options() -> VaultOptions {
-    VaultOptions::new().kdf(KdfParams {
+fn fast_kdf() -> KdfParams {
+    KdfParams {
         m_cost_kib: 8 * 1024,
         t_cost: 1,
         p_cost: 1,
-    })
+    }
+}
+
+fn fast_options() -> VaultOptions {
+    VaultOptions::new().kdf(fast_kdf())
 }
 
 fn write_source(root: &Path, file: &str, bytes: &[u8]) -> PathBuf {
@@ -51,6 +58,20 @@ fn add(vault: &mut Vault, root: &Path, name: &str, bytes: &[u8]) {
 
 /// Builds the pre-crash vault for `op` inside `root`.
 fn setup(op: &str, root: &Path) {
+    if op == "migrate" {
+        keres::fault_injection::seed_legacy_vault(
+            &root.join("vault"),
+            PASSWORD,
+            &[
+                ("keep.txt", Some(b"keep")),
+                ("target.txt", Some(b"old contents")),
+            ],
+            fast_kdf(),
+        )
+        .unwrap();
+        return;
+    }
+
     let mut vault = Vault::new(root.join("vault"));
     vault.init_with_options(PASSWORD, fast_options()).unwrap();
     add(&mut vault, root, "keep.txt", b"keep");
@@ -63,6 +84,16 @@ fn setup(op: &str, root: &Path) {
         "batch" => {
             add(&mut vault, root, "a.txt", b"old a");
             add(&mut vault, root, "b.txt", b"remove b");
+        }
+        "rotate" => {
+            add(&mut vault, root, "target.txt", b"rotate me");
+            vault.add_keyslot(PASSWORD, "crash-second-slot").unwrap();
+            let _kit = vault.create_recovery_kit(PASSWORD).unwrap();
+        }
+        "recover" => {
+            add(&mut vault, root, "target.txt", b"recover me");
+            let code = vault.create_recovery_kit(PASSWORD).unwrap();
+            std::fs::write(root.join("recovery-code.txt"), code.expose()).unwrap();
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -113,6 +144,16 @@ fn run_op(vault_path: &Path, op: &str) {
             std::fs::write(tree.join("sub").join("b.txt"), b"tree b").unwrap();
             vault.add(&tree, Some("tree")).unwrap();
         }
+        "rotate" => {
+            vault.rotate(PASSWORD, ROTATED_PASSWORD).unwrap();
+        }
+        "recover" => {
+            let code = std::env::var(RECOVERY_CODE_ENV).expect("recovery code in environment");
+            vault.recover(&code, RECOVERED_PASSWORD).unwrap();
+        }
+        "migrate" => {
+            vault.migrate(PASSWORD).unwrap();
+        }
         other => panic!("unknown scenario {other}"),
     }
 }
@@ -135,13 +176,18 @@ fn crash_worker_child() {
     println!("steps={}", keres::fault_injection::steps());
 }
 
-fn run_worker(vault: &Path, op: &str, limit: u64) -> Output {
-    Command::new(std::env::current_exe().unwrap())
+fn run_worker(vault: &Path, op: &str, limit: u64, recovery_code: Option<&str>) -> Output {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", "crash_worker_child", "--nocapture"])
         .env(WORKER_ENV, "1")
         .env("KERES_CRASH_VAULT", vault)
         .env("KERES_CRASH_OP", op)
-        .env("KERES_CRASH_LIMIT", limit.to_string())
+        .env("KERES_CRASH_LIMIT", limit.to_string());
+    if let Some(code) = recovery_code {
+        command.env(RECOVERY_CODE_ENV, code);
+    }
+    command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -176,13 +222,32 @@ fn read_entry(vault: &Vault, name: &str) -> Option<Vec<u8>> {
 
 /// Reopens the vault after the simulated crash and checks its invariants.
 fn verify_after_crash(vault_path: &Path, op: &str) {
-    let mut vault = Vault::new(vault_path.to_path_buf());
-    vault
-        .unlock(PASSWORD)
-        .unwrap_or_else(|e| panic!("unlock failed after crash during {op}: {e}"));
+    let (mut vault, password) = match op {
+        // A crash before the cut-over leaves the legacy manifest in place.
+        // Finishing the upgrade is the documented recovery path, and the
+        // re-run must preserve the old contents.
+        "migrate" => {
+            let mut vault = Vault::new(vault_path.to_path_buf());
+            vault
+                .unlock(PASSWORD)
+                .unwrap_or_else(|e| panic!("unlock failed after crash during migrate: {e}"));
+            if matches!(vault.list(), Err(keres::Error::MigrationRequired)) {
+                vault
+                    .migrate(PASSWORD)
+                    .unwrap_or_else(|e| panic!("re-migration failed after crash: {e}"));
+            }
+            (vault, PASSWORD.to_string())
+        }
+        // Rotation and recovery change which passphrase opens the vault. Try
+        // the post-operation password first: unlocking also finishes a
+        // journaled rotation, after which the old password stops working.
+        "rotate" => unlock_after_crash(vault_path, op, &[ROTATED_PASSWORD, PASSWORD]),
+        "recover" => unlock_after_crash(vault_path, op, &[RECOVERED_PASSWORD, PASSWORD]),
+        _ => unlock_after_crash(vault_path, op, &[PASSWORD]),
+    };
 
     let report = vault
-        .verify(PASSWORD)
+        .verify(&password)
         .unwrap_or_else(|e| panic!("verify failed after crash during {op}: {e}"));
     assert!(
         report.missing.is_empty(),
@@ -259,18 +324,56 @@ fn verify_after_crash(vault_path: &Path, op: &str) {
             }
         }
         "set_padding" => {}
+        "rotate" => {
+            assert_eq!(read_entry(&vault, "target.txt").unwrap(), b"rotate me");
+        }
+        "recover" => {
+            assert_eq!(read_entry(&vault, "target.txt").unwrap(), b"recover me");
+        }
+        "migrate" => {
+            assert_eq!(read_entry(&vault, "target.txt").unwrap(), b"old contents");
+        }
         other => panic!("unknown scenario {other}"),
     }
+}
+
+/// Unlocks after a crash, trying the post-operation password first.
+fn unlock_after_crash(vault_path: &Path, op: &str, candidates: &[&str]) -> (Vault, String) {
+    let mut last = None;
+    for password in candidates {
+        let mut vault = Vault::new(vault_path.to_path_buf());
+        match vault.unlock(password) {
+            Ok(()) => return (vault, (*password).to_string()),
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!(
+        "unlock failed after crash during {op}: {}",
+        last.expect("at least one candidate")
+    );
 }
 
 fn crash_matrix(op: &str) {
     let template_dir = tempfile::tempdir().unwrap();
     setup(op, template_dir.path());
+    // The recovery kit is created once during setup; the printed code is not
+    // stored in the vault, so it is passed to each child through the
+    // environment.
+    let recovery_code = if op == "recover" {
+        Some(std::fs::read_to_string(template_dir.path().join("recovery-code.txt")).unwrap())
+    } else {
+        None
+    };
 
     // Measure the number of durable checkpoints on an untouched copy.
     let measure_dir = tempfile::tempdir().unwrap();
     fresh_vault_copy(template_dir.path(), measure_dir.path());
-    let measured = run_worker(&measure_dir.path().join("vault"), op, 0);
+    let measured = run_worker(
+        &measure_dir.path().join("vault"),
+        op,
+        0,
+        recovery_code.as_deref(),
+    );
     assert!(
         measured.status.success(),
         "measurement run failed for {op}: {}",
@@ -291,7 +394,7 @@ fn crash_matrix(op: &str) {
         fresh_vault_copy(template_dir.path(), case_dir.path());
         let vault_path = case_dir.path().join("vault");
 
-        let output = run_worker(&vault_path, op, step);
+        let output = run_worker(&vault_path, op, step, recovery_code.as_deref());
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             !output.status.success(),
@@ -339,4 +442,19 @@ fn directory_add_is_crash_safe_at_every_checkpoint() {
 #[test]
 fn compaction_is_crash_safe_at_every_checkpoint() {
     crash_matrix("set_padding");
+}
+
+#[test]
+fn rotation_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("rotate");
+}
+
+#[test]
+fn recovery_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("recover");
+}
+
+#[test]
+fn migration_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("migrate");
 }

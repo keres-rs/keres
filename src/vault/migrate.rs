@@ -206,6 +206,118 @@ fn remove_legacy_blob(vault_dir: &Path, master: &Key, entry_path: &str) -> Resul
     Ok(())
 }
 
+/// Builds a 0.5.x-style vault with manifest v2 and path-addressed blobs.
+///
+/// `None` denotes a directory placeholder. Compiled only for unit tests and
+/// the `fault-injection` crash harness; it is not part of the shipped library.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn seed_legacy_vault(
+    dir: &Path,
+    password: &str,
+    entries: &[(&str, Option<&[u8]>)],
+    kdf: crate::kdf::KdfParams,
+) -> Result<()> {
+    use std::io::Cursor;
+
+    use crate::container::KeyDerivation;
+    use crate::vault::keystore::KeyStore;
+
+    std::fs::create_dir_all(dir.join("d"))?;
+
+    let mut store = KeyStore::new();
+    let config = store.init(password, kdf)?;
+    let master = store.master_key()?.clone();
+    let cfg_json = serde_json::to_string_pretty(&config).map_err(|_| Error::InvalidVault)?;
+    crate::fsutil::atomic_write(&dir.join("vault.config"), cfg_json.as_bytes())?;
+
+    let mut files = ManifestMap::new();
+    for (path, data) in entries {
+        write_legacy_blob(dir, &master, path, *data)?;
+        files.insert(
+            path.to_string(),
+            EntryMetadata {
+                id: String::new(),
+                original_name: path.to_string(),
+                original_size: data.map(|b| b.len() as u64).unwrap_or(0),
+                is_directory: data.is_none(),
+                children: None,
+                content_hash: None,
+            },
+        );
+    }
+
+    // Wire up child lists exactly like the v2 writer did.
+    let paths: Vec<String> = files.keys().cloned().collect();
+    let directory_paths: Vec<String> = files
+        .iter()
+        .filter(|(_, meta)| meta.is_directory)
+        .map(|(path, _)| path.clone())
+        .collect();
+    for dir_path in directory_paths {
+        let prefix = format!("{dir_path}/");
+        let children: Vec<String> = paths
+            .iter()
+            .filter(|p| p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
+            .cloned()
+            .collect();
+        files.get_mut(&dir_path).unwrap().children = Some(children);
+    }
+
+    let manifest = serde_json::json!({ "version": 2, "files": files });
+    let plaintext = serde_json::to_vec(&manifest).map_err(|_| Error::InvalidVault)?;
+
+    let mut object_salt = [0u8; container::SALT_LEN];
+    crate::crypto::fill_random(&mut object_salt);
+    let kd = KeyDerivation::Hkdf { object_salt };
+    let mut bytes = Vec::new();
+    container::write_container(
+        &mut bytes,
+        &kd,
+        None,
+        Some(&master),
+        PayloadType::Manifest,
+        b"vault-manifest",
+        Some(&mut Cursor::new(plaintext)),
+        None,
+        Padding::None,
+        None,
+    )?;
+    crate::fsutil::atomic_write(&dir.join("d").join(".manifest.enc"), &bytes)
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn write_legacy_blob(dir: &Path, master: &Key, path: &str, data: Option<&[u8]>) -> Result<()> {
+    use std::io::Cursor;
+
+    use crate::container::KeyDerivation;
+
+    let mut object_salt = [0u8; container::SALT_LEN];
+    crate::crypto::fill_random(&mut object_salt);
+    let kd = KeyDerivation::Hkdf { object_salt };
+    let (typ, mut src) = match data {
+        Some(bytes) => (PayloadType::File, Some(Cursor::new(bytes.to_vec()))),
+        None => (PayloadType::Directory, None),
+    };
+
+    let mut blob = Vec::new();
+    container::write_container(
+        &mut blob,
+        &kd,
+        None,
+        Some(master),
+        typ,
+        path.as_bytes(),
+        src.as_mut().map(|c| c as &mut dyn Read),
+        None,
+        Padding::None,
+        None,
+    )?;
+
+    let target = legacy_blob_path(dir, master, path);
+    crate::fsutil::create_private_dir(target.parent().unwrap())?;
+    crate::fsutil::atomic_write(&target, &blob)
+}
+
 /// Adapts the migration's bounded plaintext channel to [`std::io::Read`].
 struct ChannelReader {
     rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
@@ -248,110 +360,11 @@ impl Read for ChannelReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
     use std::path::PathBuf;
 
-    use crate::container::KeyDerivation;
-    use crate::crypto;
     use crate::kdf::KdfParams;
     use crate::vault::keystore::KeyStore;
     use crate::vault::Vault;
-
-    /// Builds a 0.5.x-style vault with manifest v2 and path-addressed blobs.
-    /// `None` denotes a directory placeholder.
-    fn write_legacy_vault(dir: &Path, password: &str, entries: &[(&str, Option<&[u8]>)]) {
-        std::fs::create_dir_all(dir.join("d")).unwrap();
-
-        let mut store = KeyStore::new();
-        let config = store.init(password, KdfParams::new()).unwrap();
-        let master = store.master_key().unwrap().clone();
-        let cfg_json = serde_json::to_string_pretty(&config).unwrap();
-        crate::fsutil::atomic_write(&dir.join("vault.config"), cfg_json.as_bytes()).unwrap();
-
-        let mut files = ManifestMap::new();
-        for (path, data) in entries {
-            write_legacy_blob(dir, &master, path, *data);
-            files.insert(
-                path.to_string(),
-                EntryMetadata {
-                    id: String::new(),
-                    original_name: path.to_string(),
-                    original_size: data.map(|b| b.len() as u64).unwrap_or(0),
-                    is_directory: data.is_none(),
-                    children: None,
-                    content_hash: None,
-                },
-            );
-        }
-
-        // Wire up child lists exactly like the v2 writer did.
-        let paths: Vec<String> = files.keys().cloned().collect();
-        let directory_paths: Vec<String> = files
-            .iter()
-            .filter(|(_, meta)| meta.is_directory)
-            .map(|(path, _)| path.clone())
-            .collect();
-        for dir_path in directory_paths {
-            let prefix = format!("{dir_path}/");
-            let children: Vec<String> = paths
-                .iter()
-                .filter(|p| p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
-                .cloned()
-                .collect();
-            files.get_mut(&dir_path).unwrap().children = Some(children);
-        }
-
-        let manifest = serde_json::json!({ "version": 2, "files": files });
-        let plaintext = serde_json::to_vec(&manifest).unwrap();
-
-        let mut object_salt = [0u8; container::SALT_LEN];
-        crypto::fill_random(&mut object_salt);
-        let kd = KeyDerivation::Hkdf { object_salt };
-        let mut bytes = Vec::new();
-        container::write_container(
-            &mut bytes,
-            &kd,
-            None,
-            Some(&master),
-            PayloadType::Manifest,
-            b"vault-manifest",
-            Some(&mut Cursor::new(plaintext)),
-            None,
-            Padding::None,
-            None,
-        )
-        .unwrap();
-        crate::fsutil::atomic_write(&dir.join("d").join(".manifest.enc"), &bytes).unwrap();
-    }
-
-    fn write_legacy_blob(dir: &Path, master: &Key, path: &str, data: Option<&[u8]>) {
-        let mut object_salt = [0u8; container::SALT_LEN];
-        crypto::fill_random(&mut object_salt);
-        let kd = KeyDerivation::Hkdf { object_salt };
-        let (typ, mut src) = match data {
-            Some(bytes) => (PayloadType::File, Some(Cursor::new(bytes.to_vec()))),
-            None => (PayloadType::Directory, None),
-        };
-
-        let mut blob = Vec::new();
-        container::write_container(
-            &mut blob,
-            &kd,
-            None,
-            Some(master),
-            typ,
-            path.as_bytes(),
-            src.as_mut().map(|c| c as &mut dyn Read),
-            None,
-            Padding::None,
-            None,
-        )
-        .unwrap();
-
-        let target = legacy_blob_path(dir, master, path);
-        crate::fsutil::create_private_dir(target.parent().unwrap()).unwrap();
-        crate::fsutil::atomic_write(&target, &blob).unwrap();
-    }
 
     fn blobs_under(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
@@ -375,7 +388,7 @@ mod tests {
         let dir = tmp.path().join("vault");
         let big: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
 
-        write_legacy_vault(
+        seed_legacy_vault(
             &dir,
             "correct horse",
             &[
@@ -385,7 +398,9 @@ mod tests {
                 ("docs/sub", None),
                 ("docs/sub/b.bin", Some(big.as_slice())),
             ],
-        );
+            KdfParams::new(),
+        )
+        .unwrap();
 
         let old_blobs = blobs_under(&dir.join("d"));
         assert_eq!(old_blobs.len(), 5);
@@ -425,7 +440,7 @@ mod tests {
     fn legacy_vault_reports_migration_required() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("vault");
-        write_legacy_vault(&dir, "pw", &[("a.txt", Some(b"a"))]);
+        seed_legacy_vault(&dir, "pw", &[("a.txt", Some(b"a"))], KdfParams::new()).unwrap();
 
         let mut vault = Vault::new(dir);
         vault.unlock("pw").unwrap();
@@ -436,7 +451,7 @@ mod tests {
     fn wrong_password_is_authentication_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("vault");
-        write_legacy_vault(&dir, "pw", &[("a.txt", Some(b"a"))]);
+        seed_legacy_vault(&dir, "pw", &[("a.txt", Some(b"a"))], KdfParams::new()).unwrap();
 
         let mut vault = Vault::new(dir);
         assert!(matches!(vault.migrate("nope"), Err(Error::Authentication)));

@@ -4,6 +4,15 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Crash-injection coverage for deep rotation, recovery kits, and the v2 → v3
+  migration. Each operation is replayed through the same abort-at-every-
+  checkpoint harness as ordinary mutations; an interrupted migration is
+  verified by re-running it, which is the documented recovery path.
+
 ## [0.8.2] - 2026-12-09
 
 ### Changed
