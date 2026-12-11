@@ -11,7 +11,7 @@ compatibility or convenience.
 
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of
-  scope.
+  scope. See the [design note](./timing-hardening.md).
 - **Rollback detection.** Investigate a MAC'd monotonically increasing
   generation stored outside the vault directory. Without trusted external
   state this improves detection, not prevention. See the

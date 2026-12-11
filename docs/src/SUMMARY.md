@@ -34,6 +34,7 @@
 # Design notes
 
 - [Rollback detection](./rollback-detection.md)
+- [Timing and count hardening](./timing-hardening.md)
 
 # Project
 
