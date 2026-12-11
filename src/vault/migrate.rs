@@ -26,6 +26,7 @@ use crate::padding::Padding;
 use crate::sanitize;
 
 use super::file_ops as blobs;
+use super::lock::VaultLock;
 use super::manifest::{self, EntryMetadata, ManifestMap};
 use super::new_entry_id;
 
@@ -43,7 +44,7 @@ pub struct MigrationReport {
 ///
 /// The caller must hold the vault's exclusive lock and have authenticated
 /// `master` against the on-disk config.
-pub(crate) fn run(vault_dir: &Path, master: &Key) -> Result<MigrationReport> {
+pub(crate) fn run(vault_dir: &Path, master: &Key, lock: VaultLock) -> Result<MigrationReport> {
     let legacy = manifest::load_legacy_v2(vault_dir, master)?;
 
     let mut upgraded = ManifestMap::new();
@@ -95,7 +96,7 @@ pub(crate) fn run(vault_dir: &Path, master: &Key) -> Result<MigrationReport> {
 
     // Cut-over point: every new blob exists, so replacing the manifest makes
     // the upgrade visible atomically (temp file + rename).
-    manifest::save(vault_dir, &upgraded, master, Padding::None)?;
+    manifest::save(vault_dir, &upgraded, master, Padding::None, lock)?;
 
     // Legacy blobs are unreachable now. Best-effort removal matches normal
     // `remove`; anything left behind is an orphan for `prune_orphans`.

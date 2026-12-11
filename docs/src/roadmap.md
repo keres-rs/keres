@@ -9,8 +9,6 @@ compatibility or convenience.
 
 ## 0.8.x follow-ups
 
-- **Group commit.** Coalesce concurrent writers into one durable index batch
-  so a busy vault pays for one `sync_data` per group instead of per mutation.
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of
   scope.
@@ -40,9 +38,9 @@ compatibility or convenience.
   is the 1.0 review. Until then, minor releases may change APIs.
 - **Format freeze.** Declare the current envelope, config, and manifest
   versions stable and document the long-term compatibility promise.
-- **Operational hardening.** The single-writer crash-injection matrix covers
-  add, replace, remove, rename, batch, directory add, and compaction. Extend it
-  to rotation, migration, recovery, and cross-platform filesystem runs.
+- **Operational hardening.** The crash-injection matrix covers add, replace,
+  remove, rename, batch, directory add, compaction, rotation, migration, and
+  recovery on Linux. Extend it to cross-platform filesystem runs.
 
 ## Explicitly out of scope
 

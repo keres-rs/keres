@@ -170,7 +170,10 @@ pub(crate) fn run(
     faults::hit();
 
     // The index log was encrypted under the old master and extends the old
-    // snapshot; the new snapshot replaces both.
+    // snapshot; the new snapshot replaces both. Make any record a writer is
+    // still waiting on durable first: the new snapshot contains it, but the
+    // writer must not return before one of the two is on disk.
+    index_log::flush_pending(vault_dir)?;
     index_log::remove_all(vault_dir)?;
     faults::hit();
 

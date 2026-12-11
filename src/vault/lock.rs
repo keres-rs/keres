@@ -27,16 +27,25 @@ impl VaultLock {
     /// Attempts to take an exclusive lock, failing immediately if another
     /// process holds any lock.
     pub(crate) fn exclusive(vault_dir: &Path) -> Result<Self> {
-        Self::acquire(vault_dir, Mode::Exclusive)
+        Self::acquire(vault_dir, Mode::Exclusive, false)
+    }
+
+    /// Takes an exclusive lock, waiting for the current holder to release it.
+    ///
+    /// Used only by the group-commit barrier, which has already released the
+    /// lock its record was appended under and must make progress even while
+    /// other writers are working.
+    pub(crate) fn exclusive_blocking(vault_dir: &Path) -> Result<Self> {
+        Self::acquire(vault_dir, Mode::Exclusive, true)
     }
 
     /// Attempts to take a shared lock, failing immediately if another process
     /// holds an exclusive lock.
     pub(crate) fn shared(vault_dir: &Path) -> Result<Self> {
-        Self::acquire(vault_dir, Mode::Shared)
+        Self::acquire(vault_dir, Mode::Shared, false)
     }
 
-    fn acquire(vault_dir: &Path, mode: Mode) -> Result<Self> {
+    fn acquire(vault_dir: &Path, mode: Mode, blocking: bool) -> Result<Self> {
         let path = lock_path(vault_dir);
 
         // The vault directory is private, but never follow a planted symlink:
@@ -57,15 +66,22 @@ impl VaultLock {
             .open(&path)?;
         crate::fsutil::restrict_perms(&path);
 
-        let result = match mode {
-            Mode::Exclusive => FileExt::try_lock(&file),
-            Mode::Shared => FileExt::try_lock_shared(&file),
-        };
-
-        match result {
-            Ok(()) => Ok(Self { file }),
-            Err(fs4::TryLockError::WouldBlock) => Err(Error::VaultBusy),
-            Err(fs4::TryLockError::Error(e)) => Err(e.into()),
+        match (mode, blocking) {
+            (Mode::Exclusive, false) => match FileExt::try_lock(&file) {
+                Ok(()) => Ok(Self { file }),
+                Err(fs4::TryLockError::WouldBlock) => Err(Error::VaultBusy),
+                Err(fs4::TryLockError::Error(e)) => Err(e.into()),
+            },
+            (Mode::Shared, false) => match FileExt::try_lock_shared(&file) {
+                Ok(()) => Ok(Self { file }),
+                Err(fs4::TryLockError::WouldBlock) => Err(Error::VaultBusy),
+                Err(fs4::TryLockError::Error(e)) => Err(e.into()),
+            },
+            (Mode::Exclusive, true) => match FileExt::lock(&file) {
+                Ok(()) => Ok(Self { file }),
+                Err(e) => Err(e.into()),
+            },
+            (Mode::Shared, true) => unreachable!("blocking shared locks are not used"),
         }
     }
 }

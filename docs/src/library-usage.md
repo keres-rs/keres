@@ -318,6 +318,37 @@ vault.lock();
 If any operation fails, the index is unchanged. Newly written blobs become
 orphans and can be reclaimed with `prune_orphans`.
 
+## Concurrency and durability
+
+Writers from separate `Vault` handles (threads or processes) coordinate through
+an advisory lock on the vault directory. A conflicting operation fails with
+`Error::VaultBusy` instead of waiting; retry it after a short yield:
+
+```rust,no_run
+use keres::{Error, Vault};
+
+let mut vault = Vault::new("myvault".into());
+loop {
+    match vault.add(std::path::Path::new("notes.txt"), None) {
+        Ok(()) => break,
+        Err(Error::VaultBusy) => std::thread::yield_now(),
+        Err(e) => return Err(e.into()),
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Index commits are **group-committed**. Each mutation appends its record under
+the exclusive lock, releases the lock, and waits for a shared durability
+barrier. Whichever writer reaches the barrier first fsyncs the log once for
+the whole group, so a busy vault does not pay one `sync_data` per mutation.
+A mutation still returns only after its record is durable, and a later durable
+record always implies the earlier records in the same log are durable too.
+Compaction, rotation, and migration flush any pending group before replacing
+the log. A record may be visible to a concurrent reader before its writer
+returns, but if that writer returns an error the machine-wide durability of
+the record is unknown; treat a failed mutation as "may have applied".
+
 ## Integrity checks and cleanup
 
 ```rust

@@ -15,6 +15,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Vault::open_reader` and `EntryReader`: a lazy `std::io::Read` handle that
   decrypts one entry on demand while holding a shared lock, so applications
   can parse or forward an entry without staging its plaintext first.
+- Group commit for the index log. Concurrent writers now share one `sync_data`
+  barrier instead of paying a separate flush per mutation, while every
+  successful mutation still returns only after its record is durable.
+  Compaction, rotation, and migration flush pending records before replacing
+  or deleting the log.
 
 ## [0.8.2] - 2026-12-09
 

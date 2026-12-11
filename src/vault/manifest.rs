@@ -29,6 +29,7 @@ use crate::error::{Error, Result};
 use crate::fsutil;
 use crate::padding::Padding;
 use crate::vault::index_log::{self, LogOp};
+use crate::vault::lock::VaultLock;
 
 /// SHA-256 length used to bind a log to its snapshot.
 const HASH_LEN: usize = 32;
@@ -293,14 +294,19 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
 /// authenticated log batch, and a fresh snapshot is written when the log has
 /// accumulated enough records. The snapshot must already exist ([`init`]
 /// creates it); a legacy snapshot is replaced wholesale during migration.
-/// Callers hold the exclusive vault lock.
+///
+/// The caller passes its exclusive lock in: the append happens under it, but
+/// the durability barrier runs after the lock is released so concurrent
+/// writers can share one `sync_data`. Returns the generation and record count
+/// of the committed state.
 pub(crate) fn save(
     vault_dir: &Path,
     files: &ManifestMap,
     master: &Key,
     padding: Padding,
-) -> Result<()> {
-    save_with_limit(vault_dir, files, master, padding, MAX_MANIFEST_LEN)
+    lock: VaultLock,
+) -> Result<(u64, u64)> {
+    save_with_limit(vault_dir, files, master, padding, MAX_MANIFEST_LEN, lock)
 }
 
 fn save_with_limit(
@@ -309,7 +315,8 @@ fn save_with_limit(
     master: &Key,
     padding: Padding,
     max_len: u64,
-) -> Result<()> {
+    lock: VaultLock,
+) -> Result<(u64, u64)> {
     padding.validate()?;
     let (mut snapshot, snapshot_sha256) = match load_snapshot(vault_dir, master) {
         Ok(state) => state,
@@ -317,8 +324,10 @@ fn save_with_limit(
             // The legacy index is replaced wholesale; never try to merge with
             // records that belong to another schema.
             let blob = encode_with_limit(files, master, 1, padding, max_len)?;
+            index_log::flush_pending(vault_dir)?;
             index_log::remove_all(vault_dir)?;
-            return fsutil::atomic_write(&path(vault_dir), &blob);
+            fsutil::atomic_write(&path(vault_dir), &blob)?;
+            return Ok((1, 0));
         }
         Err(e) => return Err(e),
     };
@@ -331,8 +340,9 @@ fn save_with_limit(
         snapshot.generation,
     )?;
 
+    let records = log.as_ref().map_or(0, |info| info.next_index);
     if snapshot.files == *files && snapshot.padding == padding {
-        return Ok(());
+        return Ok((snapshot.generation, records));
     }
 
     // `replay` guarantees this matches the snapshot; prefer the log's copy so
@@ -347,19 +357,20 @@ fn save_with_limit(
     if policy_changed || log.as_ref().is_some_and(|info| info.should_compact()) {
         let generation = generation.saturating_add(1);
         let blob = encode_with_limit(files, master, generation, padding, max_len)?;
-        return index_log::compact(vault_dir, &blob, generation);
+        index_log::compact(vault_dir, &blob, generation)?;
+        return Ok((generation, 0));
     }
 
     let ops = diff(&snapshot.files, files);
     if ops.is_empty() {
-        return Ok(());
+        return Ok((generation, records));
     }
     // A batch can fit in the log while the complete catalog no longer fits
     // in a snapshot. Check the projected size before appending so future
     // compaction can always materialize this state.
     let projected_len = snapshot_encoded_len(files, generation.saturating_add(1), padding)?;
     ensure_snapshot_fits(projected_len, max_len)?;
-    index_log::append(
+    let (info, ticket) = index_log::append(
         vault_dir,
         master,
         &snapshot_sha256,
@@ -367,7 +378,12 @@ fn save_with_limit(
         log.as_ref(),
         &ops,
     )?;
-    Ok(())
+    let version = (info.generation, info.next_index);
+    // The record is written; release the lock so other writers can join the
+    // same durability barrier, then wait for the shared fsync.
+    drop(lock);
+    ticket.wait()?;
+    Ok(version)
 }
 
 /// Replaces the authenticated size-padding policy.
@@ -579,7 +595,14 @@ mod tests {
         let master = Key::generate();
         init(dir, &master, Padding::None).unwrap();
         let original = ManifestMap::from([("a".into(), meta("a"))]);
-        save(dir, &original, &master, Padding::None).unwrap();
+        save(
+            dir,
+            &original,
+            &master,
+            Padding::None,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
         let log_path = dir.join("d").join(index_log::LOG_FILE);
         let original_log = std::fs::read(&log_path).unwrap();
 
@@ -594,13 +617,28 @@ mod tests {
             full_size
         );
         assert!(matches!(
-            save_with_limit(dir, &files, &master, Padding::None, full_size - 1),
+            save_with_limit(
+                dir,
+                &files,
+                &master,
+                Padding::None,
+                full_size - 1,
+                VaultLock::exclusive(dir).unwrap(),
+            ),
             Err(Error::Operation(_))
         ));
         assert_eq!(std::fs::read(&log_path).unwrap(), original_log);
         assert_eq!(load(dir, &master).unwrap(), original);
 
-        save_with_limit(dir, &files, &master, Padding::None, full_size).unwrap();
+        save_with_limit(
+            dir,
+            &files,
+            &master,
+            Padding::None,
+            full_size,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
         assert_eq!(load(dir, &master).unwrap(), files);
     }
 
@@ -618,7 +656,14 @@ mod tests {
 
         files.insert("a".into(), meta("a"));
         files.insert("b".into(), meta("b"));
-        save(dir, &files, &master, Padding::None).unwrap();
+        save(
+            dir,
+            &files,
+            &master,
+            Padding::None,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
 
         // The snapshot bytes are untouched; mutations live in the log.
         assert_eq!(std::fs::read(path(dir)).unwrap(), snapshot);
@@ -627,7 +672,14 @@ mod tests {
 
         // Deletes are recorded too.
         files.remove("a");
-        save(dir, &files, &master, Padding::None).unwrap();
+        save(
+            dir,
+            &files,
+            &master,
+            Padding::None,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(path(dir)).unwrap(), snapshot);
         assert_eq!(load(dir, &master).unwrap(), files);
     }
@@ -644,14 +696,28 @@ mod tests {
 
         for i in 0..512 {
             files.insert(format!("e{i}"), meta(&format!("e{i}")));
-            save(dir, &files, &master, Padding::None).unwrap();
+            save(
+                dir,
+                &files,
+                &master,
+                Padding::None,
+                VaultLock::exclusive(dir).unwrap(),
+            )
+            .unwrap();
         }
         assert!(log_len(dir) > 200, "expected a populated log");
         assert_eq!(std::fs::read(path(dir)).unwrap(), original);
 
         // The next save reaches the record threshold and compacts.
         files.insert("after".into(), meta("after"));
-        save(dir, &files, &master, Padding::None).unwrap();
+        save(
+            dir,
+            &files,
+            &master,
+            Padding::None,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
 
         assert!(std::fs::read(path(dir)).unwrap() != original);
         assert!(log_len(dir) < 200, "log should restart after compaction");

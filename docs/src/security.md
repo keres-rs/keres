@@ -196,7 +196,7 @@ Keres uses two informal levels in its documentation:
 | Number of top-level entries | Visible | Visible (coarse) | Count bucketing is not implemented |
 | Access patterns | Visible | Visible | No ORAM; reads/writes and timing are observable |
 | Modification times | OS-level | OS-level | Not coarsened |
-| Index mutation count / order | Visible via log size | Visible via log size | Group commit and timing jitter are future work |
+| Index mutation count / order | Visible via log size | Visible via log size | Group commit coalesces fsyncs; timing jitter and count bucketing are future work |
 | Deleted-entry recoverability | Blob removed | Blob removed | Old copies remain decryptable unless `erase` is used |
 | Rollback to an older valid copy | Possible | Possible | No hardware-backed anti-rollback counter |
 

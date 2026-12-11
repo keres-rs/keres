@@ -450,10 +450,20 @@ Compaction writes `generation + 1` into the new snapshot and its empty log.
 Generations make replace/compaction swaps unambiguous, but without
 hardware-backed state they are not rollback detectors.
 
-A log batch is written with one `write_all` plus `sync_data`. A crash may
-leave a torn final record; replay stops at the last valid record and the next
-append truncates the tail. Damage in the middle of the log is an error, never
-a silent truncation.
+A log batch is written with one `write_all` under the exclusive vault lock.
+The writer then releases the lock and waits for a **group commit** barrier:
+the first waiter takes the lock back and calls `sync_data` once for every
+record appended since the previous barrier. Writers that arrive while a
+barrier is in flight join the next one. Because the log is one file, any
+durable record implies the whole prefix is durable, so sharing a barrier never
+weakens the guarantee that a successful mutation is on disk before it returns.
+A crash may leave a torn final record; replay stops at the last valid record
+and the next append truncates the tail. Damage in the middle of the log is an
+error, never a silent truncation.
+
+Compaction, rotation, and migration hold the lock throughout and flush any
+pending group before they replace or delete the log. A record can therefore
+never be dropped by a snapshot swap that did not include it.
 
 When the log reaches 512 records or 8 MiB, the next save compacts it: a fresh
 snapshot is written, a new empty log is created that names it by SHA-256, and

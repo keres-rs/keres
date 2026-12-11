@@ -6,6 +6,7 @@
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use keres::{Error, KdfParams, Vault, VaultOptions};
 
 const MIB: usize = 1024 * 1024;
 
@@ -63,5 +64,67 @@ fn single_file(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, container_pipeline, single_file);
+/// Small mutations through the index log. The concurrent case shares group
+/// commit barriers across eight handles; the sequential case pays one barrier
+/// per replace.
+fn vault_group_commit(c: &mut Criterion) {
+    const WRITERS: usize = 8;
+    const PAYLOAD: [u8; 64] = [0xA5; 64];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("vault");
+    let options = VaultOptions::new().kdf(KdfParams {
+        m_cost_kib: 8 * 1024,
+        t_cost: 1,
+        p_cost: 1,
+    });
+
+    let mut init = Vault::new(dir.clone());
+    init.init_with_options("bench", options).unwrap();
+    let names: Vec<String> = (0..WRITERS).map(|i| format!("f{i}.bin")).collect();
+    for name in &names {
+        init.add_from_reader(name, &PAYLOAD[..], None).unwrap();
+    }
+    init.lock();
+
+    let mut handles: Vec<Vault> = (0..WRITERS)
+        .map(|_| {
+            let mut vault = Vault::new(dir.clone());
+            vault.unlock("bench").unwrap();
+            vault
+        })
+        .collect();
+
+    fn commit(vault: &mut Vault, name: &str) {
+        loop {
+            match vault.replace_from_reader(name, &PAYLOAD[..], None) {
+                Ok(()) => return,
+                Err(Error::VaultBusy) => std::thread::yield_now(),
+                Err(e) => panic!("benchmark commit failed: {e}"),
+            }
+        }
+    }
+
+    let mut group = c.benchmark_group("vault_commit_8x64B");
+    group.bench_function("sequential", |b| {
+        b.iter(|| {
+            for name in &names {
+                commit(&mut handles[0], name);
+            }
+        })
+    });
+    group.bench_function("concurrent", |b| {
+        b.iter(|| {
+            std::thread::scope(|scope| {
+                for (index, vault) in handles.iter_mut().enumerate() {
+                    let name = names[index].as_str();
+                    scope.spawn(move || commit(vault, name));
+                }
+            });
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(benches, container_pipeline, single_file, vault_group_commit);
 criterion_main!(benches);

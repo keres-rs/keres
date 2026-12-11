@@ -41,6 +41,7 @@ use crate::sanitize;
 /// on-disk file forcing a huge allocation. Real configs are a few KiB.
 const MAX_CONFIG_LEN: u64 = 1024 * 1024;
 
+pub(crate) mod commit;
 pub(crate) mod file_ops;
 pub(crate) mod index_log;
 pub(crate) mod keystore;
@@ -497,12 +498,11 @@ impl Vault {
             all.insert(root_name.clone(), meta);
         }
 
-        manifest::save(&self.path, &all, &master, padding)?;
-        let (gen2, records2) = manifest::current_version(&self.path, &master)?;
+        let (generation, records) = manifest::save(&self.path, &all, &master, padding, _lock)?;
         Ok(WriteOutcome::Applied {
             version: IndexVersion {
-                generation: gen2,
-                records: records2,
+                generation,
+                records,
             },
         })
     }
@@ -572,13 +572,12 @@ impl Vault {
             ..meta
         };
         all.insert(name.to_string(), meta);
-        manifest::save(&self.path, &all, &master, padding)?;
+        let (generation, records) = manifest::save(&self.path, &all, &master, padding, _lock)?;
         let _ = blobs::remove_blob(&self.path, &master, &old_id);
-        let (gen2, records2) = manifest::current_version(&self.path, &master)?;
         Ok(WriteOutcome::Applied {
             version: IndexVersion {
-                generation: gen2,
-                records: records2,
+                generation,
+                records,
             },
         })
     }
@@ -716,7 +715,7 @@ impl Vault {
         }
 
         // Phase 2: commit index atomically.
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         Ok(())
     }
 
@@ -775,7 +774,7 @@ impl Vault {
             ..meta
         };
         all.insert(name.to_string(), meta);
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         let _ = blobs::remove_blob(&self.path, &master, &old_id);
         Ok(())
     }
@@ -844,7 +843,7 @@ impl Vault {
                 ..meta
             },
         );
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         Ok(())
     }
 
@@ -912,7 +911,7 @@ impl Vault {
                 ..meta
             },
         );
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         let _ = blobs::remove_blob(&self.path, &master, &old_id);
         Ok(())
     }
@@ -1084,7 +1083,7 @@ impl Vault {
             all.insert(new_path, meta);
         }
 
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         Ok(())
     }
 
@@ -1109,7 +1108,7 @@ impl Vault {
         }
 
         let removed_ids = remove_subtree(&mut all, name);
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
         for id in removed_ids {
             let _ = blobs::remove_blob(&self.path, &master, &id);
         }
@@ -1256,7 +1255,7 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let master = config.unwrap_master_key(password)?;
-        migrate::run(&self.path, &master)
+        migrate::run(&self.path, &master, _lock)
     }
 
     /// Creates or replaces the vault's printable recovery kit.
@@ -1633,7 +1632,7 @@ impl Vault {
             }
         }
 
-        manifest::save(&self.path, &all, &master, padding)?;
+        manifest::save(&self.path, &all, &master, padding, _lock)?;
 
         // The commit is durable; reclaim blobs the new index no longer
         // references (old versions from replaces and removed subtrees).

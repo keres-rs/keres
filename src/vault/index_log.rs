@@ -49,6 +49,7 @@ use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
 use crate::faults;
 use crate::fsutil;
+use crate::vault::commit;
 use crate::vault::manifest;
 
 use super::manifest::{EntryMetadata, ManifestMap};
@@ -317,8 +318,11 @@ pub(crate) fn replay(
 
 /// Appends one mutation batch, creating the log when needed.
 ///
-/// Returns the updated metadata. A torn tail from an earlier crash is
-/// truncated first, so new records are always replayable.
+/// Returns the updated metadata plus a commit ticket. The record is written
+/// under the caller's exclusive lock but is not fsynced here: the caller drops
+/// the lock and waits on the ticket so concurrent writers can share one
+/// barrier. A torn tail from an earlier crash is truncated first, so new
+/// records are always replayable.
 pub(crate) fn append(
     vault_dir: &Path,
     master: &Key,
@@ -326,7 +330,7 @@ pub(crate) fn append(
     generation: u64,
     log: Option<&LogInfo>,
     ops: &[LogOp],
-) -> Result<LogInfo> {
+) -> Result<(LogInfo, commit::Ticket)> {
     if ops.is_empty() {
         return Err(Error::Operation("empty index batch".into()));
     }
@@ -398,12 +402,56 @@ pub(crate) fn append(
     faults::hit();
     file.write_all(&record)?;
     faults::hit();
-    file.sync_data()?;
-    faults::hit();
 
     info.next_index += 1;
     info.valid_len += record.len() as u64;
-    Ok(info)
+    Ok((info, commit::register(vault_dir)))
+}
+
+/// Flushes the current log so every pending record becomes durable.
+///
+/// Used by the group-commit barrier while it holds the exclusive vault lock,
+/// and by compaction/rotation before they replace or delete the log. When the
+/// log has already been replaced by a snapshot, the snapshot is flushed
+/// instead: it must contain every replayed record or the replacement would
+/// not have been installed.
+pub(crate) fn sync_log(vault_dir: &Path) -> Result<()> {
+    let log = log_path(vault_dir);
+    match OpenOptions::new().write(true).open(&log) {
+        Ok(file) => {
+            file.sync_data()?;
+            faults::hit();
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .read(true)
+                .open(manifest::path(vault_dir))
+            {
+                Ok(file) => {
+                    file.sync_data()?;
+                    faults::hit();
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fsutil::sync_dir(&vault_dir.join("d"));
+                    faults::hit();
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Makes every record appended by this process durable before a caller
+/// replaces or removes the log.
+///
+/// The caller must hold the exclusive vault lock; see
+/// [`commit::flush_locked`].
+pub(crate) fn flush_pending(vault_dir: &Path) -> Result<()> {
+    commit::flush_locked(vault_dir)
 }
 
 /// Writes a new snapshot and replaces the log with an empty one.
@@ -412,6 +460,11 @@ pub(crate) fn append(
 /// Callers are expected to run this under the exclusive vault lock and to
 /// resolve any previous compaction with [`recover`] first.
 pub(crate) fn compact(vault_dir: &Path, snapshot: &[u8], generation: u64) -> Result<()> {
+    // The old log is about to be removed. Make any record that a writer is
+    // still waiting on durable first; its data is also in `snapshot`, but the
+    // writer must not return before one of the two is on disk.
+    flush_pending(vault_dir)?;
+
     let snapshot_sha256 = digest(snapshot);
     fsutil::atomic_write(&next_snapshot_path(vault_dir), snapshot)?;
 
@@ -642,7 +695,9 @@ mod tests {
         let snapshot = b"snapshot-one";
         let hash = digest(snapshot);
 
-        let info = append(dir, &master, &hash, 7, None, &[put("a"), put("b")]).unwrap();
+        let info = append(dir, &master, &hash, 7, None, &[put("a"), put("b")])
+            .unwrap()
+            .0;
         assert_eq!(info.next_index, 1);
         let info = append(
             dir,
@@ -652,7 +707,8 @@ mod tests {
             Some(&info),
             &[LogOp::Delete { path: "a".into() }, put("c")],
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(info.next_index, 2);
 
         let (files, info) = replay_all(dir, &master, snapshot, 7).unwrap();
@@ -671,7 +727,7 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot-one";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 3, None, &[put("a")]).unwrap();
+        let info = append(dir, &master, &hash, 3, None, &[put("a")]).unwrap().0;
 
         // A different snapshot cannot replay this log.
         let mut files = ManifestMap::new();
@@ -705,7 +761,7 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap();
+        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
         // A second record makes the first failure provably tampering rather
         // than a crash-torn final write. (On its own, a single unreadable
         // final record is indistinguishable from a torn append; the snapshot
@@ -726,7 +782,7 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap();
+        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
 
         // Simulate a crash halfway through the next record's write.
         let mut file = OpenOptions::new().append(true).open(log_path(dir)).unwrap();
@@ -740,7 +796,9 @@ mod tests {
         assert!(files.contains_key("a"));
 
         // The next append discards the torn tail before writing.
-        let info3 = append(dir, &master, &hash, 1, Some(&info2), &[put("b")]).unwrap();
+        let info3 = append(dir, &master, &hash, 1, Some(&info2), &[put("b")])
+            .unwrap()
+            .0;
         assert_eq!(info3.next_index, 2);
         assert_eq!(
             std::fs::metadata(log_path(dir)).unwrap().len(),
@@ -759,7 +817,7 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap();
+        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
         append(dir, &master, &hash, 1, Some(&info), &[put("b")]).unwrap();
 
         // Flip the last byte (part of the AEAD tag) of the first record.
@@ -792,7 +850,7 @@ mod tests {
         let master = Key::generate();
         let old_snapshot = b"old-snapshot";
         let hash = digest(old_snapshot);
-        let info = append(dir, &master, &hash, 4, None, &[put("a")]).unwrap();
+        let info = append(dir, &master, &hash, 4, None, &[put("a")]).unwrap().0;
         append(dir, &master, &hash, 4, Some(&info), &[put("b")]).unwrap();
 
         let new_snapshot = b"new-snapshot";
