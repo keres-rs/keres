@@ -198,7 +198,7 @@ Keres uses two informal levels in its documentation:
 | Modification times | OS-level | OS-level | Not coarsened |
 | Index mutation count / order | Visible via log size | Visible via log size | Group commit coalesces fsyncs; timing jitter and count bucketing are future work |
 | Deleted-entry recoverability | Blob removed | Blob removed | Old copies remain decryptable unless `erase` is used |
-| Rollback to an older valid copy | Possible | Possible | No hardware-backed anti-rollback counter |
+| Rollback to an older valid copy | Possible | Possible | No external anchor yet; see [rollback detection](./rollback-detection.md) |
 
 Padding hides exact sizes, not which blob was accessed or when. It also adds
 storage overhead: adaptive padding wastes up to the current bucket size.

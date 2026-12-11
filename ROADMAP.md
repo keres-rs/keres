@@ -29,6 +29,8 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
 - Cross-platform filesystem coverage, including behavior on network and
   FUSE filesystems.
 - Optional timing and mutation-count coarsening for the index log.
+- Rollback detection using a MAC'd external anchor
+  ([design note](docs/src/rollback-detection.md)).
 
 ## Performance and ergonomics
 

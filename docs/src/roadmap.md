@@ -14,7 +14,8 @@ compatibility or convenience.
   scope.
 - **Rollback detection.** Investigate a MAC'd monotonically increasing
   generation stored outside the vault directory. Without trusted external
-  state this improves detection, not prevention.
+  state this improves detection, not prevention. See the
+  [design note](./rollback-detection.md).
 - **Documentation and examples.** Keep the book, rustdoc, and CLI help in
   sync; add end-to-end examples for recovery and rotation.
 - **Embedding ergonomics.** Continue widening the in-memory API (for example

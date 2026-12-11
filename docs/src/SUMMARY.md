@@ -31,6 +31,10 @@
 - [Crash safety](./crash-safety.md)
 - [Troubleshooting](./troubleshooting.md)
 
+# Design notes
+
+- [Rollback detection](./rollback-detection.md)
+
 # Project
 
 - [Roadmap](./roadmap.md)
