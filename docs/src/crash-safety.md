@@ -47,7 +47,10 @@ Run it locally with:
 cargo test --features fault-injection --test crash
 ```
 
-CI runs the same command as the `Crash-injection matrix` job.
+CI runs the same command as the `Crash-injection matrix` job on Linux,
+Windows, and macOS. The scenario table is identical on every platform: the
+harness only uses public API calls plus process spawning, copying, and
+`abort`, all of which are portable.
 
 ## Scenarios
 
@@ -91,9 +94,11 @@ Not covered by this harness:
 - **Concurrent writers.** The vault uses an advisory lock; the matrix exercises
   a single writer that dies. Multi-process interleavings are a separate
   concern.
-- **Cross-platform durability differences.** CI runs the matrix on Linux.
-  Windows `MoveFileEx` semantics and macOS `F_FULLFSYNC` behaviour are
-  documented but not crash-injected.
+- **Filesystem-specific durability details.** CI runs the matrix on Linux,
+  Windows, and macOS, so the platform rename and lock code is exercised under
+  real process death. The harness cannot prove that a particular filesystem
+  honors `sync_data`/`sync_all` as documented, and it does not force
+  `F_FULLFSYNC` on macOS; a lying device remains out of scope.
 - **Key material in memory.** `abort()` does not scrub process memory; memory
   hygiene is covered by `zeroize` and code review, not by this harness.
 
