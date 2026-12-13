@@ -18,6 +18,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Container chunks are encrypted and decrypted by a bounded ordered worker
+  pipeline (up to eight workers, two chunks in flight per worker). The wire
+  format and authentication are unchanged; output is byte-identical to the
+  sequential engine. Single-chunk objects stay sequential.
 - The vault manifest is now version 4. Version 3 manifests are read normally
   and upgraded on the first write, even when the logical index is unchanged.
   Entry metadata added by a newer build cannot be silently dropped by an older

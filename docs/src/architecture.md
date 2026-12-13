@@ -180,6 +180,16 @@ so there is no decompression-bomb analogue.
 The maximum object size is `2^24` chunks × 64 KiB = **1 TiB**. The
 `MAX_CHUNK_COUNT` guard prevents nonce-space exhaustion and counter overflow.
 
+Chunks are independent because each carries its own index in the nonce and
+AAD, so encryption and decryption run through a bounded ordered worker
+pipeline. Up to eight workers process chunks concurrently and results are
+written or yielded strictly in index order; the wire bytes are identical to
+a sequential run. At most two chunks per worker are in flight, so memory stays
+around 1 MiB per active stream regardless of object size. Empty and
+single-chunk objects stay on the sequential path, avoiding thread-startup cost
+for small values. A worker panic is converted into `Error::Encryption` instead
+of stalling the collector.
+
 ### Nonce strategy
 
 | Record type | Nonce | Rationale |
