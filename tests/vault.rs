@@ -114,6 +114,16 @@ fn directory_tree_roundtrip_and_recursive_remove() {
 
     v.add(&root, Some("photos")).unwrap();
     assert_eq!(v.list().unwrap().len(), 1); // only top-level shown
+    let all: Vec<_> = v
+        .list_recursive()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        all,
+        vec!["photos", "photos/a.png", "photos/sub", "photos/sub/b.png"]
+    );
 
     // Extract recreates the whole subtree under dest.
     let dest = v.path().parent().unwrap().join("restored");

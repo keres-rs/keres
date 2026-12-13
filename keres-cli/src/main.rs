@@ -148,6 +148,9 @@ enum Commands {
     List {
         /// Vault name (stored in `~/.keres/vaults/<name>`).
         vault: String,
+        /// Include files inside directories.
+        #[arg(short, long)]
+        recursive: bool,
     },
     /// Extract/decrypt a file from the vault.
     Extract {
@@ -518,12 +521,16 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             v.remove(&name)?;
             println!("Removed successfully!");
         }
-        Commands::List { vault } => {
+        Commands::List { vault, recursive } => {
             let dir = existing_vault_path(&vault)?;
             let password = passwords.read("Enter vault password")?;
             let mut v = Vault::new(dir);
             v.unlock(password.as_str())?;
-            let files = v.list()?;
+            let files = if recursive {
+                v.list_recursive()?
+            } else {
+                v.list()?
+            };
             if files.is_empty() {
                 println!("Vault is empty");
                 return Ok(());

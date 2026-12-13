@@ -1179,6 +1179,35 @@ impl Vault {
             .collect())
     }
 
+    /// Lists every entry in the vault, including the contents of directories.
+    ///
+    /// Entries are returned in lexicographic path order, so a directory entry
+    /// always precedes its children. A file stored at `docs/report.pdf` is
+    /// returned as `docs/report.pdf`, not relative to its parent.
+    ///
+    /// Use [`Vault::list`] when only the top level is needed.
+    ///
+    /// ```no_run
+    /// let vault = keres::Vault::new("secrets".into());
+    /// for entry in vault.list_recursive()? {
+    ///     println!("{}{}", entry.name, if entry.is_directory { "/" } else { "" });
+    /// }
+    /// # Ok::<(), keres::Error>(())
+    /// ```
+    pub fn list_recursive(&self) -> Result<Vec<EntryInfo>> {
+        let master = self.require_unlocked()?;
+        let _lock = self.lock_shared()?;
+        let all = manifest::load(&self.path, &master)?;
+        Ok(all
+            .iter()
+            .map(|(k, m)| EntryInfo {
+                name: k.clone(),
+                size: m.original_size,
+                is_directory: m.is_directory,
+            })
+            .collect())
+    }
+
     /// Extracts an entry.
     ///
     /// * Files are written to `dest` (temp file + rename).

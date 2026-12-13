@@ -108,11 +108,12 @@ on a terminal; requires `--force` on a non-interactive stdin.
 ### `keres list`
 
 ```text
-keres list <VAULT>
+keres list <VAULT> [--recursive]
 ```
 
 Lists top-level entries with name, size, and type. Directory sizes are shown
-as `-`. Does not touch entry blobs.
+as `-`. With `--recursive` (or `-r`), every child entry is listed by its full
+vault-relative path. Does not touch entry blobs.
 
 ### `keres extract`
 

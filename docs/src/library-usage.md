@@ -169,6 +169,11 @@ for entry in vault.list()? {
     );
 }
 
+// Or flatten the whole tree, including children of directories.
+for entry in vault.list_recursive()? {
+    println!("{}", entry.name);
+}
+
 // Extract a file or a whole directory under `dest`.
 let path = vault.extract("pictures", Path::new("./restored"))?;
 println!("restored {}", path.display());

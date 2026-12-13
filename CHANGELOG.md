@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Vault::list_recursive` returns every entry in path order, including the
+  contents of directories. `keres list --recursive` exposes the same view in
+  the CLI.
+
 ## [0.8.3] - 2026-12-11
 
 ### Added
