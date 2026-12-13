@@ -67,6 +67,10 @@ pub(crate) fn run(vault_dir: &Path, master: &Key, lock: VaultLock) -> Result<Mig
             is_directory: old.is_directory,
             children: old.children.clone(),
             content_hash: None,
+            // Legacy manifests carry no mode/mtime. The migrated entries keep
+            // the private extraction defaults.
+            mode: None,
+            modified: None,
         };
 
         if old.is_directory {
@@ -243,6 +247,8 @@ pub(crate) fn seed_legacy_vault(
                 is_directory: data.is_none(),
                 children: None,
                 content_hash: None,
+                mode: None,
+                modified: None,
             },
         );
     }

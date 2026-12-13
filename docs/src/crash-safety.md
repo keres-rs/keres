@@ -62,7 +62,7 @@ CI runs the same command as the `Crash-injection matrix` job.
 | `set_padding` | `keep.txt` | policy change (forces compaction) | snapshot/log pair is consistent; interrupted compaction recovers |
 | `rotate` | `keep.txt`, `target.txt`, a second keyslot, a recovery kit | deep rotation to a new password | one password opens the vault; every entry verifies; kit and journal reach a consistent state |
 | `recover` | `keep.txt`, `target.txt`, a recovery kit | reset the password with the code | data verifies under the old or the recovered password; the kit is consumed only after the config commit |
-| `migrate` | legacy manifest v2 with `keep.txt`, `target.txt` | v2 → v3 upgrade | if the cut-over was not reached, re-running `migrate` preserves the contents; no mixed index |
+| `migrate` | legacy manifest v2 with `keep.txt`, `target.txt` | v2 → current upgrade | if the cut-over was not reached, re-running `migrate` preserves the contents; no mixed index |
 | `add`/`replace`/`remove`/`rename` | — | — | every referenced entry is extracted and compared with its authenticated size and hash |
 
 Verification uses the public API only: `Vault::unlock`, `Vault::verify`,

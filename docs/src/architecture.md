@@ -412,10 +412,22 @@ encrypted index; no ciphertext is re-encrypted.
 
 The logical index is a `BTreeMap<String, EntryMetadata>` serialized to JSON.
 Each entry records a non-empty 128-bit hex `id`, original name, size,
-directory flag, child lists, and an optional SHA-256 of the plaintext
-(`content_hash`). The hash binds a blob to the exact contents recorded by the
+directory flag, child lists, an optional SHA-256 of the plaintext
+(`content_hash`), and optional Unix permission bits (`mode`) plus modification
+time (`modified`). The hash binds a blob to the exact contents recorded by the
 index; it is `None` for entries written by releases before the field existed,
 which are size-checked only.
+
+`mode` stores only the low nine permission bits (`0o777`): setuid, setgid and
+sticky bits are stripped at capture and never restored. `modified` is Unix
+seconds plus nanoseconds, normalized so pre-epoch times are represented
+exactly. Both fields are absent for entries added from a reader (there is no
+source filesystem) and for entries migrated from a v2 manifest.
+
+Manifest version 4 introduced `mode` and `modified`. A v3 snapshot is read
+normally, but the first mutation rewrites it as v4 even when the logical index
+did not change. This prevents an older binary, which cannot represent the new
+fields, from appending log records that silently drop them.
 
 The index is stored in two parts:
 
@@ -473,11 +485,12 @@ and migration install a new snapshot and remove any log encrypted under the
 old index key.
 
 Version 2 manifests are rejected by the reader with `MigrationRequired` (and
-an empty ID in a version 3 manifest is rejected as `InvalidVault`; IDs are the
+an empty ID in a v3 or v4 manifest is rejected as `InvalidVault`; IDs are the
 root of blob identity, so a missing one cannot be repaired safely).
 `Vault::migrate` / `keres migrate` upgrades a v2 vault in place: it
-re-encrypts every entry under a fresh ID, then commits the v3 snapshot
+re-encrypts every entry under a fresh ID, then commits the current snapshot
 atomically. A failure before that commit leaves the legacy manifest intact.
+Versions 3 and 4 are both accepted; v3 is upgraded to v4 on the next write.
 
 Load semantics:
 
@@ -510,7 +523,7 @@ Load semantics:
 | `remove_keyslot(id, pw)` | Revokes a slot, authorized by a passphrase from a slot that remains; the last slot is refused |
 | `verify(pw)` | Decrypts every blob (type-checked), checks size and content hash against the replayed index; returns `IntegrityReport` |
 | `prune_orphans()` | Deletes `.enc` blobs and stale `.tmp-*` files under `d/` that no index record references; refuses if the snapshot is missing |
-| `migrate(pw)` | One-way v2 → v3 upgrade: re-encrypts every entry under a fresh ID, swaps the snapshot atomically, then removes legacy blobs |
+| `migrate(pw)` | One-way v2 → current upgrade: re-encrypts every entry under a fresh ID, swaps the snapshot atomically, then removes legacy blobs |
 | `create_recovery_kit(pw)` | Verifies the password, writes `vault.recovery`, returns a one-time `RecoveryCode` |
 | `recover(code, new_pw)` | Unwraps the master with the code, validates it against the index, re-wraps the config, consumes the kit |
 
@@ -628,8 +641,9 @@ Rules that keep the ecosystem stable:
    versions with `UnsupportedVersion`. Released versions remain readable.
 3. A released `PayloadType` never changes meaning. New object kinds are new
    types with new AAD contexts.
-4. Schema-bearing payloads (config v3, manifest v3) carry their own inner
-   version integers, checked after authentication.
+4. Schema-bearing payloads (config v3, manifest v4) carry their own inner
+   version integers, checked after authentication. The current manifest reader
+   also accepts v3 and upgrades it on the next write.
 5. Only the current format is accepted. Any other magic returns
    `IncompatibleFormat`; extract old data with the release that wrote it, then
    re-add it. A 0.5.x vault manifest (v2) returns `MigrationRequired` and is

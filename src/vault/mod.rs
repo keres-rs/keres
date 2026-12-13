@@ -272,6 +272,13 @@ pub struct EntryInfo {
     pub size: u64,
     /// Directory placeholder or file.
     pub is_directory: bool,
+    /// Unix permission bits captured at add time, if the entry recorded them.
+    ///
+    /// Only the low nine bits (`0o777`) are stored; special bits are never
+    /// preserved. `None` means extraction keeps the private default.
+    pub mode: Option<u32>,
+    /// Modification time captured at add time, if known.
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// Result of a full-integrity check.
@@ -480,6 +487,7 @@ impl Vault {
             add_directory_tree(&self.path, &master, &source, &root_name, &mut all, padding)?;
         } else {
             let id = new_entry_id();
+            let (mode, modified) = capture_entry_metadata(&source);
             let meta = EntryMetadata {
                 id: id.clone(),
                 original_name: root_name.clone(),
@@ -487,6 +495,8 @@ impl Vault {
                 is_directory: false,
                 children: None,
                 content_hash: None,
+                mode,
+                modified,
             };
             let (_, hash, size) =
                 blobs::write_entry(&self.path, &master, &id, &meta, Some(&source), padding)?;
@@ -555,6 +565,7 @@ impl Vault {
         // Copy-on-write, as in `replace`.
         let old_id = existing.id.clone();
         let id = new_entry_id();
+        let (mode, modified) = capture_entry_metadata(&source);
 
         let meta = EntryMetadata {
             id: id.clone(),
@@ -563,6 +574,8 @@ impl Vault {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode,
+            modified,
         };
         let (_, hash, size) =
             blobs::write_entry(&self.path, &master, &id, &meta, Some(&source), padding)?;
@@ -696,6 +709,7 @@ impl Vault {
             add_directory_tree(&self.path, &master, &source, &root_name, &mut all, padding)?;
         } else {
             let id = new_entry_id();
+            let (mode, modified) = capture_entry_metadata(&source);
             let meta = EntryMetadata {
                 id: id.clone(),
                 original_name: root_name.clone(),
@@ -703,6 +717,8 @@ impl Vault {
                 is_directory: false,
                 children: None,
                 content_hash: None,
+                mode,
+                modified,
             };
             let (_, hash, size) =
                 blobs::write_entry(&self.path, &master, &id, &meta, Some(&source), padding)?;
@@ -757,6 +773,7 @@ impl Vault {
         // A failed save therefore leaves the previous version fully readable.
         let old_id = existing.id.clone();
         let id = new_entry_id();
+        let (mode, modified) = capture_entry_metadata(&source);
 
         let meta = EntryMetadata {
             id: id.clone(),
@@ -765,6 +782,8 @@ impl Vault {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode,
+            modified,
         };
         let (_, hash, size) =
             blobs::write_entry(&self.path, &master, &id, &meta, Some(&source), padding)?;
@@ -818,6 +837,8 @@ impl Vault {
         }
 
         let id = new_entry_id();
+        // A reader-backed entry has no source path, so there are no mode or
+        // mtime values to preserve; extraction keeps the private defaults.
         let meta = EntryMetadata {
             id: id.clone(),
             original_name: name.to_string(),
@@ -825,6 +846,8 @@ impl Vault {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode: None,
+            modified: None,
         };
         let (_, hash, size) = blobs::write_entry_from_reader(
             &self.path,
@@ -886,6 +909,8 @@ impl Vault {
         let old_id = existing.id.clone();
 
         let id = new_entry_id();
+        // A reader-backed entry has no source path, so there are no mode or
+        // mtime values to preserve; extraction keeps the private defaults.
         let meta = EntryMetadata {
             id: id.clone(),
             original_name: name.to_string(),
@@ -893,6 +918,8 @@ impl Vault {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode: None,
+            modified: None,
         };
         let (_, hash, size) = blobs::write_entry_from_reader(
             &self.path,
@@ -1171,11 +1198,7 @@ impl Vault {
         Ok(all
             .iter()
             .filter(|(k, _)| !k.contains('/'))
-            .map(|(k, m)| EntryInfo {
-                name: k.clone(),
-                size: m.original_size,
-                is_directory: m.is_directory,
-            })
+            .map(|(k, m)| entry_info(k, m))
             .collect())
     }
 
@@ -1198,14 +1221,7 @@ impl Vault {
         let master = self.require_unlocked()?;
         let _lock = self.lock_shared()?;
         let all = manifest::load(&self.path, &master)?;
-        Ok(all
-            .iter()
-            .map(|(k, m)| EntryInfo {
-                name: k.clone(),
-                size: m.original_size,
-                is_directory: m.is_directory,
-            })
-            .collect())
+        Ok(all.iter().map(|(k, m)| entry_info(k, m)).collect())
     }
 
     /// Extracts an entry.
@@ -1235,10 +1251,15 @@ impl Vault {
 
         if !meta.is_directory {
             stream_blob_to_file(&self.path, &master, &meta, dest)?;
+            restore_entry_metadata(dest, &meta)?;
             return Ok(dest.to_path_buf());
         }
 
         crate::fsutil::create_private_dir(dest)?;
+        // Directory metadata is applied after the whole tree is written, in
+        // reverse path order, so recreating children cannot bump a parent's
+        // recorded mtime.
+        let mut directories = vec![(dest.to_path_buf(), meta.clone())];
         let prefix = format!("{name}/");
         for (child_path, child_meta) in all.range(prefix.clone()..) {
             if !child_path.starts_with(&prefix) {
@@ -1251,9 +1272,14 @@ impl Vault {
             let target = join_sanitized(dest, rel)?;
             if child_meta.is_directory {
                 crate::fsutil::create_private_dir(&target)?;
+                directories.push((target, child_meta.clone()));
             } else {
                 stream_blob_to_file(&self.path, &master, child_meta, &target)?;
+                restore_entry_metadata(&target, child_meta)?;
             }
+        }
+        for (target, dir_meta) in directories.iter().rev() {
+            restore_entry_metadata(target, dir_meta)?;
         }
         Ok(dest.to_path_buf())
     }
@@ -1578,6 +1604,7 @@ impl Vault {
                         written_ids.extend(created);
                     } else {
                         let id = new_entry_id();
+                        let (mode, modified) = capture_entry_metadata(&source);
                         let meta = EntryMetadata {
                             id: id.clone(),
                             original_name: root_name.clone(),
@@ -1585,6 +1612,8 @@ impl Vault {
                             is_directory: false,
                             children: None,
                             content_hash: None,
+                            mode,
+                            modified,
                         };
                         let (_, hash, size) = blobs::write_entry(
                             &self.path,
@@ -1624,6 +1653,7 @@ impl Vault {
                     }
                     // Copy-on-write: the old blob is untouched until commit.
                     let id = new_entry_id();
+                    let (mode, modified) = capture_entry_metadata(&source);
                     let meta = EntryMetadata {
                         id: id.clone(),
                         original_name: name.clone(),
@@ -1631,6 +1661,8 @@ impl Vault {
                         is_directory: false,
                         children: None,
                         content_hash: None,
+                        mode,
+                        modified,
                     };
                     let (_, hash, size) = blobs::write_entry(
                         &self.path,
@@ -1839,10 +1871,13 @@ fn add_directory_tree(
         if all.contains_key(&full) || !seen.insert(full.clone()) {
             return Err(Error::EntryExists(full));
         }
+        let (mode, modified) = capture_entry_metadata(&entry.path);
         planned.push((
             full,
             entry.is_dir,
             entry.is_file.then(|| entry.path.clone()),
+            mode,
+            modified,
         ));
     }
 
@@ -1850,6 +1885,7 @@ fn add_directory_tree(
 
     // Insert the root placeholder first so children can register with it.
     let root_id = new_entry_id();
+    let (root_mode, root_modified) = capture_entry_metadata(source_root);
     created.push(root_id.clone());
     all.insert(
         vault_name.to_string(),
@@ -1860,13 +1896,15 @@ fn add_directory_tree(
             is_directory: true,
             children: Some(Vec::new()),
             content_hash: None,
+            mode: root_mode,
+            modified: root_modified,
         },
     );
     let mut dir_paths: Vec<String> = vec![vault_name.to_string()];
 
     // WalkDir yields parents before children, so each entry's parent record
     // already exists here.
-    for (full, is_dir, source) in planned {
+    for (full, is_dir, source, mode, modified) in planned {
         let parent_full = full
             .rsplit_once('/')
             .map(|(p, _)| p.to_string())
@@ -1884,6 +1922,8 @@ fn add_directory_tree(
                     is_directory: true,
                     children: Some(Vec::new()),
                     content_hash: None,
+                    mode,
+                    modified,
                 },
             );
             dir_paths.push(full.clone());
@@ -1896,6 +1936,8 @@ fn add_directory_tree(
                 is_directory: false,
                 children: None,
                 content_hash: None,
+                mode,
+                modified,
             };
             let (_, hash, size) =
                 blobs::write_entry(vault_dir, master, &id, &meta, Some(&source), padding)?;
@@ -2012,6 +2054,32 @@ fn join_sanitized(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(base.join(rel))
 }
 
+/// Projects an index entry into the public listing type.
+fn entry_info(name: &str, meta: &EntryMetadata) -> EntryInfo {
+    EntryInfo {
+        name: name.to_string(),
+        size: meta.original_size,
+        is_directory: meta.is_directory,
+        mode: meta.mode,
+        modified: meta.modified.and_then(|time| time.to_system_time()),
+    }
+}
+
+/// Captures a source path's mode and mtime in the manifest representation.
+fn capture_entry_metadata(path: &Path) -> (Option<u32>, Option<manifest::FileTimestamp>) {
+    let (mode, modified) = crate::fsutil::capture_metadata(path);
+    (
+        mode,
+        modified.and_then(manifest::FileTimestamp::from_system_time),
+    )
+}
+
+/// Applies an entry's recorded metadata to an extracted path.
+fn restore_entry_metadata(path: &Path, meta: &EntryMetadata) -> Result<()> {
+    let modified = meta.modified.and_then(|time| time.to_system_time());
+    crate::fsutil::restore_metadata(path, meta.mode, modified)
+}
+
 /// Streams one blob's plaintext through a temp file onto `target`.
 ///
 /// Uses [`blobs::read_entry_checked`], so extraction fails (and the temp file
@@ -2100,6 +2168,8 @@ mod tests {
                 is_directory: false,
                 children: None,
                 content_hash: None,
+                mode: None,
+                modified: None,
             },
         );
 

@@ -1135,3 +1135,135 @@ fn dropping_a_reader_early_releases_the_producer_and_lock() {
     std::fs::write(&second, b"second").unwrap();
     v.add(&second, Some("second.bin")).unwrap();
 }
+
+#[cfg(unix)]
+mod metadata {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn stamp(secs: u64, nanos: u32) -> SystemTime {
+        UNIX_EPOCH + Duration::new(secs, nanos)
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        // `std::fs::set_times` postdates the crate MSRV; keep the tests on the
+        // same helper the library uses.
+        #[allow(deprecated)]
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn mtime_of(path: &Path) -> SystemTime {
+        std::fs::symlink_metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn file_mode_and_mtime_roundtrip_through_list_and_extract() {
+        let (dir, mut v) = make_vault("filemeta");
+        let src = dir.path().join("script.sh");
+        std::fs::write(&src, b"#!/bin/sh\necho hi\n").unwrap();
+        let modified = stamp(1_700_000_000, 123_456_789);
+        set_mode(&src, 0o750);
+        set_mtime(&src, modified);
+
+        v.add(&src, None).unwrap();
+
+        let listed = v.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].mode, Some(0o750));
+        assert_eq!(listed[0].modified, Some(modified));
+
+        let out = dir.path().join("out.sh");
+        v.extract("script.sh", &out).unwrap();
+        assert_eq!(mode_of(&out), 0o750);
+        assert_eq!(mtime_of(&out), modified);
+    }
+
+    #[test]
+    fn directory_modes_and_mtimes_are_restored_after_children() {
+        let (dir, mut v) = make_vault("dirmeta");
+        let root = dir.path().join("tree");
+        let sub = root.join("sub");
+        let file = sub.join("note.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"payload").unwrap();
+
+        let root_time = stamp(1_600_000_100, 1);
+        let sub_time = stamp(1_600_000_200, 2);
+        let file_time = stamp(1_600_000_300, 3);
+        set_mode(&file, 0o640);
+        set_mtime(&file, file_time);
+        set_mode(&sub, 0o711);
+        set_mtime(&sub, sub_time);
+        set_mode(&root, 0o750);
+        // The root mtime must be recorded last, after the child exists.
+        set_mtime(&root, root_time);
+
+        v.add(&root, Some("tree")).unwrap();
+
+        let listed = v.list_recursive().unwrap();
+        let root_info = listed.iter().find(|e| e.name == "tree").unwrap();
+        let sub_info = listed.iter().find(|e| e.name == "tree/sub").unwrap();
+        let file_info = listed
+            .iter()
+            .find(|e| e.name == "tree/sub/note.txt")
+            .unwrap();
+        assert_eq!(root_info.mode, Some(0o750));
+        assert_eq!(root_info.modified, Some(root_time));
+        assert_eq!(sub_info.mode, Some(0o711));
+        assert_eq!(sub_info.modified, Some(sub_time));
+        assert_eq!(file_info.mode, Some(0o640));
+        assert_eq!(file_info.modified, Some(file_time));
+
+        let out = dir.path().join("restored");
+        v.extract("tree", &out).unwrap();
+        assert_eq!(mode_of(&out), 0o750);
+        assert_eq!(mtime_of(&out), root_time);
+        assert_eq!(mode_of(&out.join("sub")), 0o711);
+        assert_eq!(mtime_of(&out.join("sub")), sub_time);
+        assert_eq!(mode_of(&out.join("sub").join("note.txt")), 0o640);
+        assert_eq!(mtime_of(&out.join("sub").join("note.txt")), file_time);
+    }
+
+    #[test]
+    fn special_permission_bits_are_never_stored_or_restored() {
+        let (dir, mut v) = make_vault("specialbits");
+        let src = dir.path().join("tool");
+        std::fs::write(&src, b"binary").unwrap();
+        set_mode(&src, 0o6755);
+
+        v.add(&src, None).unwrap();
+        let listed = v.list().unwrap();
+        assert_eq!(
+            listed[0].mode,
+            Some(0o755),
+            "setuid/setgid bits must be stripped before storage"
+        );
+
+        let out = dir.path().join("out");
+        v.extract("tool", &out).unwrap();
+        assert_eq!(mode_of(&out), 0o755);
+    }
+}
+
+#[test]
+fn reader_backed_entries_have_no_recorded_metadata() {
+    let (_dir, mut v) = make_vault("readermeta");
+    v.add_from_reader("mem.txt", &b"in memory"[..], None)
+        .unwrap();
+    let listed = v.list().unwrap();
+    assert_eq!(listed[0].mode, None);
+    assert_eq!(listed[0].modified, None);
+}

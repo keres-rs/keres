@@ -28,6 +28,57 @@ fn hex_prefix(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Captures the portable subset of an entry's metadata: Unix permission bits
+/// and the modification time.
+///
+/// Only the low nine permission bits (`0o777`) are returned. Setuid, setgid
+/// and sticky bits are intentionally dropped: restoring them on extraction
+/// would let a vault entry elevate privileges on the host.
+///
+/// A missing or unreadable source yields `(None, None)`; callers store that as
+/// "no recorded metadata" and extraction keeps the private defaults.
+pub(crate) fn capture_metadata(path: &Path) -> (Option<u32>, Option<std::time::SystemTime>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (None, None);
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    (mode, meta.modified().ok())
+}
+
+/// Applies recorded mode and modification time to an extracted entry.
+///
+/// Mode is applied first so the final mtime is not disturbed. Non-Unix
+/// platforms ignore `mode` (Windows has no equivalent permission model);
+/// `modified` is honored everywhere through `filetime`.
+pub(crate) fn restore_metadata(
+    path: &Path,
+    mode: Option<u32>,
+    modified: Option<std::time::SystemTime>,
+) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    if let Some(time) = modified {
+        // `std::fs::set_times` is newer than the crate MSRV, so use `filetime`
+        // for this one operation. The crate deprecates it in favor of the
+        // newer std API we cannot adopt yet.
+        #[allow(deprecated)]
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time))?;
+    }
+    Ok(())
+}
+
 /// Creates a new file that only the owner can read or write.
 ///
 /// `create_new` maps to `O_CREAT | O_EXCL`, so the call fails if anything —

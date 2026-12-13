@@ -11,6 +11,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Vault::list_recursive` returns every entry in path order, including the
   contents of directories. `keres list --recursive` exposes the same view in
   the CLI.
+- File and directory permission bits and modification times are captured on
+  `add`/`replace` and restored on `extract`. `EntryInfo` exposes the recorded
+  `mode` and `modified` values. Only the low nine mode bits are stored;
+  setuid, setgid and sticky bits are never preserved.
+
+### Changed
+
+- The vault manifest is now version 4. Version 3 manifests are read normally
+  and upgraded on the first write, even when the logical index is unchanged.
+  Entry metadata added by a newer build cannot be silently dropped by an older
+  one after that upgrade.
 
 ## [0.8.3] - 2026-12-11
 

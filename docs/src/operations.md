@@ -11,7 +11,7 @@ operations are deliberately destructive.
 | Change password | The wrapped master key in one keyslot | Untouched | Keep working | Keep working | One Argon2id derivation |
 | Deep rotation | A new master key and config | Re-encrypted | Revoked | Removed | Reads and rewrites every entry |
 | Erase | New master key; one entry removed | Survivors re-encrypted | Revoked | Removed | Full rotation |
-| Migration | Manifest v2 → v3 with fresh entry IDs | Re-encrypted | Kept | Kept | Reads and rewrites every entry |
+| Migration | Manifest v2 → current with fresh entry IDs | Re-encrypted | Kept | Kept | Reads and rewrites every entry |
 
 Changing a password is cheap and should be the default. Rotate only when the
 data key itself may be compromised, or when policy requires periodic

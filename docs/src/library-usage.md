@@ -174,6 +174,12 @@ for entry in vault.list_recursive()? {
     println!("{}", entry.name);
 }
 
+// `mode` and `modified` are captured from the source when known; extraction
+// restores them. Special permission bits are never stored or restored.
+for entry in vault.list()? {
+    println!("{:?} {:?}", entry.mode, entry.modified);
+}
+
 // Extract a file or a whole directory under `dest`.
 let path = vault.extract("pictures", Path::new("./restored"))?;
 println!("restored {}", path.display());

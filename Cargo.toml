@@ -38,6 +38,7 @@ fault-injection = []
 [dependencies]
 aes-gcm = "0.10"
 argon2 = "0.5"
+filetime = "0.2"
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 hkdf = "0.12"
 sha2 = "0.10"
@@ -49,6 +50,7 @@ zeroize = { version = "1.7", features = ["derive"] }
 
 [dev-dependencies]
 criterion = "0.5"
+filetime = "0.2"
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 sha2 = "0.10"
 tempfile = "3.12"
