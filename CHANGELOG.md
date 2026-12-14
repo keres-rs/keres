@@ -41,6 +41,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   recipient wrapping, while migration keeps them. See the multi-recipient
   design note.
 
+### Security
+
+- Updated `x25519-dalek` to 3.0.0 and `curve25519-dalek` to 5.1.0, clearing
+  RUSTSEC-2026-0620, a scalar-multiplication arithmetic bug in the AVX-512
+  backend. The X25519 API and the recipient construction are unchanged.
+- Updated `serde`, `serde_core`, and `serde_derive` to 1.0.230, replacing the
+  yanked 1.0.229 releases.
+
 ## [0.8.3] - 2026-12-11
 
 ### Added
