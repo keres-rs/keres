@@ -4,7 +4,7 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-14
 
 ### Added
 
@@ -447,6 +447,7 @@ Vaults and `.krs` containers written by 0.7.0 remain readable.
 
 - Pre-0.4 formats are retired; old files are rejected.
 
+[0.9.0]: https://github.com/Keres-rs/keres/compare/v0.8.3...v0.9.0
 [0.7.1]: https://github.com/Keres-rs/keres/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Keres-rs/keres/compare/v0.5.0...v0.7.0
 [0.5.0]: https://github.com/Keres-rs/keres/compare/v0.4.2...v0.5.0

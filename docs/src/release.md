@@ -166,7 +166,7 @@ mainly for people downloading an archive directly.
 ## Supported versions
 
 Keres is pre-1.0. Security fixes are applied to the latest published release
-(currently the 0.8.x line). Only the current container format is supported;
+(currently the 0.9.x line). Only the current container format is supported;
 legacy formats must be decrypted with the release that wrote them. A 0.5.x
 vault can be upgraded in place with `keres migrate`.
 

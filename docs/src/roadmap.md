@@ -7,7 +7,7 @@ the work that is finished; completed changes are recorded in
 Anything that weakens an authenticated property will not be accepted for
 compatibility or convenience.
 
-## 0.8.x follow-ups
+## 0.9.x follow-ups
 
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of

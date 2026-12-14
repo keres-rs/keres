@@ -1,6 +1,6 @@
 # Multi-recipient keys
 
-> Status: implemented in the unreleased `0.8.x` line. The vault config format
+> Status: implemented in the `0.9.0` release. The vault config format
 > moves from version 3 to version 4; version 3 is read and upgraded on the next
 > key operation. The container, manifest, and index-log formats are unchanged.
 
