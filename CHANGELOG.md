@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   HKDF-SHA256, and AES-256-GCM with AAD binding the recipient id and both
   public keys; non-contributory exchanges are rejected. At least one password
   keyslot always remains and recipient keys cannot manage credentials.
+- GitHub releases now use release notes generated from the reviewed changelog
+  section, with installation, download-verification, and documentation links.
+  A missing, undated, or empty section fails the release instead of publishing
+  auto-generated pull-request titles.
 
 ### Changed
 

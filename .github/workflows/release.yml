@@ -323,11 +323,26 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [binaries, desktop-binaries]
+    needs: [verify, binaries, desktop-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      # The reviewed changelog section is the release body. A missing, empty
+      # or undated section fails here rather than publishing generic notes.
+      - name: Generate release notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 packaging/release_notes.py \
+            --version "$VERSION" \
+            --tag "$RELEASE_TAG" \
+            --output "$RUNNER_TEMP/release-notes.md"
+
       - uses: actions/download-artifact@v8
         with:
           pattern: binaries*
@@ -352,8 +367,8 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          name: Keres ${{ env.RELEASE_TAG }}
+          body_path: ${{ runner.temp }}/release-notes.md
           files: dist/*
 
   # Optional: push the rendered Homebrew and Scoop manifests into their
