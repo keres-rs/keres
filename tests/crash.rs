@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use keres::{BatchOp, KdfParams, Padding, Vault, VaultOptions};
+use keres::{BatchOp, KdfParams, Padding, RecipientKey, Vault, VaultOptions};
 
 const PASSWORD: &str = "crash-test-passphrase";
 const ROTATED_PASSWORD: &str = "crash-rotated-passphrase";
@@ -56,6 +56,11 @@ fn add(vault: &mut Vault, root: &Path, name: &str, bytes: &[u8]) {
     vault.add(&src, Some(name)).unwrap();
 }
 
+/// Deterministic recipient key so the parent and child processes agree.
+fn crash_recipient_key() -> RecipientKey {
+    RecipientKey::from_bytes([0x42; 32])
+}
+
 /// Builds the pre-crash vault for `op` inside `root`.
 fn setup(op: &str, root: &Path) {
     if op == "migrate" {
@@ -69,6 +74,14 @@ fn setup(op: &str, root: &Path) {
             fast_kdf(),
         )
         .unwrap();
+        // Upgrading the config to v4 before the legacy migration proves that
+        // migration rewrites the manifest without dropping recipients.
+        let mut legacy = Vault::new(root.join("vault"));
+        legacy.unlock(PASSWORD).unwrap();
+        legacy
+            .add_recipient(PASSWORD, &crash_recipient_key().public_key(), Some("crash"))
+            .unwrap();
+        legacy.lock();
         return;
     }
 
@@ -77,7 +90,7 @@ fn setup(op: &str, root: &Path) {
     add(&mut vault, root, "keep.txt", b"keep");
 
     match op {
-        "add" | "set_padding" | "dir_add" => {}
+        "add" | "set_padding" | "dir_add" | "recipient_add" => {}
         "replace" => add(&mut vault, root, "target.txt", b"old contents"),
         "remove" => add(&mut vault, root, "target.txt", b"remove me"),
         "rename" => add(&mut vault, root, "old.txt", b"rename me"),
@@ -94,6 +107,11 @@ fn setup(op: &str, root: &Path) {
             add(&mut vault, root, "target.txt", b"recover me");
             let code = vault.create_recovery_kit(PASSWORD).unwrap();
             std::fs::write(root.join("recovery-code.txt"), code.expose()).unwrap();
+        }
+        "recipient_remove" => {
+            vault
+                .add_recipient(PASSWORD, &crash_recipient_key().public_key(), Some("crash"))
+                .unwrap();
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -150,6 +168,21 @@ fn run_op(vault_path: &Path, op: &str) {
         "recover" => {
             let code = std::env::var(RECOVERY_CODE_ENV).expect("recovery code in environment");
             vault.recover(&code, RECOVERED_PASSWORD).unwrap();
+        }
+        "recipient_add" => {
+            vault
+                .add_recipient(PASSWORD, &crash_recipient_key().public_key(), Some("crash"))
+                .unwrap();
+        }
+        "recipient_remove" => {
+            let key = crash_recipient_key();
+            let info = vault
+                .recipients()
+                .unwrap()
+                .into_iter()
+                .find(|recipient| recipient.public_key == key.public_key())
+                .expect("setup enrolled the crash recipient");
+            vault.remove_recipient(&info.id, PASSWORD).unwrap();
         }
         "migrate" => {
             vault.migrate(PASSWORD).unwrap();
@@ -332,6 +365,32 @@ fn verify_after_crash(vault_path: &Path, op: &str) {
         }
         "migrate" => {
             assert_eq!(read_entry(&vault, "target.txt").unwrap(), b"old contents");
+            assert_eq!(
+                vault.recipients().unwrap().len(),
+                1,
+                "migration dropped a recipient"
+            );
+            let mut recipient = Vault::new(vault_path.to_path_buf());
+            recipient
+                .unlock_recipient(&crash_recipient_key())
+                .unwrap_or_else(|e| panic!("recipient failed after migration: {e}"));
+            let mut out = Vec::new();
+            recipient.extract_to_writer("keep.txt", &mut out).unwrap();
+            assert_eq!(out, b"keep");
+        }
+        "recipient_add" | "recipient_remove" => {
+            // The config write is atomic: the recipient is either fully
+            // enrolled or fully absent, never half-present.
+            let mut recipient = Vault::new(vault_path.to_path_buf());
+            match recipient.unlock_recipient(&crash_recipient_key()) {
+                Ok(()) => {
+                    let mut out = Vec::new();
+                    recipient.extract_to_writer("keep.txt", &mut out).unwrap();
+                    assert_eq!(out, b"keep");
+                }
+                Err(keres::Error::Authentication) => {}
+                Err(e) => panic!("unexpected recipient error after {op}: {e}"),
+            }
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -452,6 +511,16 @@ fn rotation_is_crash_safe_at_every_checkpoint() {
 #[test]
 fn recovery_is_crash_safe_at_every_checkpoint() {
     crash_matrix("recover");
+}
+
+#[test]
+fn recipient_enrollment_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("recipient_add");
+}
+
+#[test]
+fn recipient_removal_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("recipient_remove");
 }
 
 #[test]
