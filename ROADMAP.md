@@ -35,10 +35,8 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Performance and ergonomics
 
-- A parallel chunk pipeline. The format already permits it: chunks are
-  independent.
-- Entry metadata (mode, mtime) and recursive listing.
-- Multi-recipient keys (X25519).
+The parallel chunk pipeline, entry mode/mtime preservation, recursive
+listing, and X25519 recipients shipped in the current development cycle.
 
 ## Out of scope
 

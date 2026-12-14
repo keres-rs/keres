@@ -22,3 +22,6 @@ keres = { path = "..", version = "0.8.3" }
 clap.workspace = true
 rpassword.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.12"

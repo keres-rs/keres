@@ -159,7 +159,8 @@ pub mod prelude {
     };
     pub use crate::vault::{
         BatchOp, EntryInfo, EntryReader, IndexVersion, IntegrityReport, KeyslotInfo,
-        MigrationReport, RecoveryCode, RotationReport, Vault, VaultOptions, WriteOutcome,
+        MigrationReport, RecipientInfo, RecipientKey, RecipientPublicKey, RecoveryCode,
+        RotationReport, Vault, VaultOptions, WriteOutcome,
     };
 }
 
@@ -175,7 +176,8 @@ pub use streaming::{
 };
 pub use vault::{
     BatchOp, EntryInfo, EntryReader, IndexVersion, IntegrityReport, KeyslotInfo, MigrationReport,
-    RecoveryCode, RotationReport, Vault, VaultOptions, WriteOutcome,
+    RecipientInfo, RecipientKey, RecipientPublicKey, RecoveryCode, RotationReport, Vault,
+    VaultOptions, WriteOutcome,
 };
 
 /// Crate version, handy for CLI `--version` output.

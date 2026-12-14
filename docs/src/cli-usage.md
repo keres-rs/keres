@@ -14,6 +14,7 @@ command, or see the [CLI reference](./cli-reference.md) for every option.
 |---|---|
 | Password prompts | Interactive terminal prompt by default |
 | Non-interactive sources | `--password-file`, `--password-stdin`, `KERES_PASSWORD` |
+| Recipient unlock | `--recipient-key <PATH>` for data commands |
 | Exit status | `0` on success; `1` on any error, including failed verification |
 | Vault location | `$KERES_HOME/vaults/<name>` or `~/.keres/vaults/<name>` |
 | Overwrite policy | Refuses existing outputs unless `--force` |
@@ -209,7 +210,7 @@ These commands can delete data or invalidate credentials:
 | Command | Effect |
 |---|---|
 | `remove <vault> <name>` | Deletes an entry and its subtree |
-| `rotate <vault>` | Re-encrypts everything under a new master key; revokes other keyslots and the recovery kit |
+| `rotate <vault>` | Re-encrypts everything under a new master key; revokes other keyslots, all recipients, and the recovery kit |
 | `erase <vault> <name>` | Removes an entry and rotates in one commit |
 | `migrate <vault>` | One-way upgrade of a 0.5.x vault |
 
@@ -235,9 +236,36 @@ Recovery code (store it offline; it will not be shown again):
   XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
 ```
 
-`recovery use personal` consumes the kit and resets the password. The full
-procedures and caveats are in
+`recovery use personal` consumes the kit and resets the password. Additional
+keyslots and all recipients are lost. The full procedures and caveats are in
 [Recovery, rotation, and migration](./operations.md).
+
+## Recipients
+
+X25519 recipients grant access without sharing a passphrase:
+
+```console
+$ keres recipient generate --out alice.key
+Private key written to alice.key (keep it secret; it is not stored in the vault).
+Recipient public key:
+  keres1d238f118975c9a49f02231d966addcf1f68e6cd8c5039e912d01a7b0cc66a14e
+
+$ keres recipient add personal --public-key keres1d238f118975c9a49f02231d966addcf1f68e6cd8c5039e912d01a7b0cc66a14e --label alice-laptop
+Authorizing vault password:
+Added recipient 44abd495e8bbe5d7.
+
+$ keres --recipient-key alice.key list personal
+$ keres --recipient-key alice.key extract personal notes.txt ./notes.txt
+
+$ keres recipient remove personal 44abd495e8bbe5d7
+Removed recipient 44abd495e8bbe5d7.
+```
+
+At least one password keyslot remains. Adding or removing a recipient requires
+an authorizing password; the recipient key can only unlock data commands.
+Revoking a recipient is forward-looking: run `keres rotate` to invalidate
+copied configs, then re-add the recipients that should remain. See the
+[multi-recipient design note](./multi-recipient.md).
 
 ## Exit status and output
 

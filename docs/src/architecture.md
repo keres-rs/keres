@@ -17,13 +17,15 @@ container format.
 ## Cryptographic primitives
 
 All primitives come from RustCrypto crates (`aes-gcm`, `argon2`, `hkdf`,
-`sha2`, `subtle`). Randomness comes from the operating system CSPRNG.
+`sha2`, `subtle`) plus `x25519-dalek` for recipient key agreement. Randomness
+comes from the operating system CSPRNG.
 
 | Primitive | Parameters | Used for |
 |---|---|---|
 | AES-256-GCM | 96-bit nonces, 128-bit tags | Every byte of ciphertext |
 | Argon2id | Default 64 MiB, t=4, p=4; stored per container | Password → KEK |
-| HKDF-SHA256 | Random 32-byte salt per object | Master/subkey separation and index-log keys |
+| HKDF-SHA256 | Random 32-byte salt per object | Master/subkey separation, index-log keys, recipient KEKs |
+| X25519 | Ephemeral-static, low-order points rejected | Recipient key agreement |
 | SHA-256 | — | Blob path derivation and per-entry content hashes |
 | `subtle::ConstantTimeEq` | — | Secret comparisons where needed |
 
@@ -55,6 +57,9 @@ Standalone .krs (kind = password):
 Vault objects (kind = hkdf):
 
   vault.config: password ──Argon2id(slot salt, params)──► KEK
+                ──AES-GCM-wrap──► master key
+
+  vault.config: X25519(ephemeral, recipient) ──HKDF──► KEK
                 ──AES-GCM-wrap──► master key
 
   entry blob:   master ──HKDF(object_salt, "keres-container-v1/" ‖ entry_id)──► content key
@@ -305,12 +310,12 @@ shared lock silently upgrades to the exclusive lock for that recovery step.
 
 `vault.config` is a small JSON document — not a container, because it must be
 parseable before any key exists. The document is capped at 1 MiB on read and
-on write. Version 3 holds a table of independent keyslots, each wrapping the
-same master key under its own password-derived KEK:
+on write. Version 4 holds a non-empty table of password keyslots plus optional
+X25519 recipient wrappings. Every credential wraps the same master key:
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "slots": [
     {
       "id": "0123456789abcdef",
@@ -319,23 +324,47 @@ same master key under its own password-derived KEK:
       "nonce": [/* 12 bytes */],
       "wrapped_master_key": [/* master ‖ GCM tag */]
     }
+  ],
+  "recipients": [
+    {
+      "id": "fedcba9876543210",
+      "label": "alice-laptop",
+      "public_key": [/* 32 bytes */],
+      "ephemeral_public": [/* 32 bytes */],
+      "nonce": [/* 12 bytes */],
+      "wrapped_master_key": [/* master ‖ GCM tag */]
+    }
   ]
 }
 ```
 
-The master key is generated once at `init`. Each slot has a fresh random salt,
-a random 96-bit nonce, and AAD `"keres-vault-config-v3/" + slot_id`, so
-wrapped keys cannot be transplanted between slots. Unlocking tries each slot;
-`change_password` re-wraps only the slot that matched; `add_keyslot` appends a
-slot; `remove_keyslot` deletes one and must be authorized by a passphrase from
-a slot that remains. Slot ids are plaintext, like the rest of the bootstrap
-structure. Wrong password and tampered config are both `Authentication`; a
-structurally malformed slot is `InvalidVault`.
+The master key is generated once at `init`. Each password slot has a fresh
+random salt, a random 96-bit nonce, and AAD
+`"keres-vault-config-v3/" + slot_id`, so wrapped keys cannot be transplanted
+between slots. Unlocking tries each slot; `change_password` re-wraps only the
+slot that matched; `add_keyslot` appends a slot; `remove_keyslot` deletes one
+and must be authorized by a passphrase from a slot that remains. Slot ids are
+plaintext, like the rest of the bootstrap structure. Wrong password and
+tampered config are both `Authentication`; a structurally malformed slot is
+`InvalidVault`.
+
+A recipient slot is produced by ephemeral-static X25519. The sender generates
+an ephemeral key `pk_e`, computes `ss = X25519(sk_e, pk_r)`, derives
+`kek = HKDF-SHA256(ss, pk_e ‖ pk_r, "keres-vault-recipient-v1")`, and seals the
+master key under a random nonce with AAD
+`"keres-vault-recipient-v1/" + id + pk_e + pk_r`. A non-contributory
+(low-order) exchange is refused. Opening binds the same fields, so moving a
+wrapped key to another slot or swapping either public key fails
+authentication. At least one password slot always remains: recipients are
+additive and cannot become the only credential. Recipient private keys are
+never stored in the vault. See the
+[multi-recipient design note](./multi-recipient.md) for lifecycle and
+revocation semantics.
 
 Version 2 configs (the 0.5.x single implicit slot, fixed nonce, AAD
-`"keres-vault-config-v2"`) are still read and are rewritten as version 3 the
-next time a key operation changes the config. The existing password does not
-change during that upgrade.
+`"keres-vault-config-v2"`) and version 3 configs (password slots only) are
+still read and are rewritten as version 4 the next time a key operation
+changes the config. Existing credentials do not change during that upgrade.
 
 ### vault.recovery
 
@@ -362,15 +391,16 @@ authenticates it.
 `Vault::recover` validates the unwrapped master against the encrypted index,
 re-wraps `vault.config` as a fresh single-slot config, and consumes the kit.
 Losing `vault.config` no longer bricks the vault; losing the code still does.
-Any extra keyslots are lost in recovery and must be re-added.
+Any extra keyslots and all X25519 recipients are lost in recovery and must be
+re-added.
 
 ### vault.rotate
 
 `Vault::rotate` / `keres rotate` performs an opt-in **deep rotation**: it
 generates a fresh master key, streams every blob through re-encryption, and
 rewrites the index under the new key. The new config has exactly one keyslot
-under the new password; other keyslots and the recovery kit wrapped the old
-master key and are discarded.
+under the new password; other keyslots, all X25519 recipients, and the
+recovery kit wrapped the old master key and are discarded.
 
 Rotation writes `d/.manifest.enc.next`, then a small `vault.rotate` journal
 containing the new config (already wrapped) and the SHA-256 of the staged
@@ -380,7 +410,7 @@ manifest — never a plaintext key:
 {
   "version": 1,
   "manifest_sha256": "…64 hex…",
-  "config": "{…v3 config…}",
+  "config": "{…v4 config…}",
   "old_blobs": ["d/ab/cd….enc", "…"]
 }
 ```
@@ -651,7 +681,7 @@ Rules that keep the ecosystem stable:
    versions with `UnsupportedVersion`. Released versions remain readable.
 3. A released `PayloadType` never changes meaning. New object kinds are new
    types with new AAD contexts.
-4. Schema-bearing payloads (config v3, manifest v4) carry their own inner
+4. Schema-bearing payloads (config v4, manifest v4) carry their own inner
    version integers, checked after authentication. The current manifest reader
    also accepts v3 and upgrades it on the next write.
 5. Only the current format is accepted. Any other magic returns

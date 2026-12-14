@@ -43,15 +43,16 @@ attachment store, or a service that keeps user documents on disk.
 - **Configurable cost.** Argon2id parameters are selectable per container and
   stored inside the ciphertext, so defaults can evolve without breaking old
   files.
-- **Operable.** Multiple keyslots, password changes, deep key rotation,
-  crypto-erasure, recovery kits, and full-integrity verification.
+- **Operable.** Multiple keyslots, X25519 recipient keys, password changes,
+  deep key rotation, crypto-erasure, recovery kits, and full-integrity
+  verification.
 
 The `keres` command-line tool in `keres-cli/` is the reference implementation
 and a scripting/debugging aid. It uses the same format as the library.
 
 `keres-desktop/` is a Rust + iced client that embeds the library
 directly. It is a separate workspace and demonstrates the vault lifecycle,
-keyslots, recovery, migration, padding, and rotation. See
+keyslots, recipients, recovery, migration, padding, and rotation. See
 [`keres-desktop/README.md`](keres-desktop/README.md).
 
 > **Status:** Keres is pre-1.0 (0.8.x). The container format is versioned and

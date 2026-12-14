@@ -15,6 +15,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `add`/`replace` and restored on `extract`. `EntryInfo` exposes the recorded
   `mode` and `modified` values. Only the low nine mode bits are stored;
   setuid, setgid and sticky bits are never preserved.
+- X25519 recipients. `Vault::add_recipient`, `remove_recipient`,
+  `unlock_recipient`, and `recipients` grant read/write access to a public key
+  without sharing a password, and `keres recipient
+  generate|add|list|remove` plus the global `--recipient-key <PATH>` flag
+  expose the same workflow. Recipient wrappings use ephemeral-static X25519,
+  HKDF-SHA256, and AES-256-GCM with AAD binding the recipient id and both
+  public keys; non-contributory exchanges are rejected. At least one password
+  keyslot always remains and recipient keys cannot manage credentials.
 
 ### Changed
 
@@ -26,6 +34,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and upgraded on the first write, even when the logical index is unchanged.
   Entry metadata added by a newer build cannot be silently dropped by an older
   one after that upgrade.
+- `vault.config` is now version 4, adding an optional `recipients` table to the
+  existing password keyslots. Version 2 and version 3 configs are read and
+  upgraded on the next key operation. `RotationReport` gains
+  `discarded_recipients`; deep rotation, erasure, and recovery discard every
+  recipient wrapping, while migration keeps them. See the multi-recipient
+  design note.
 
 ## [0.8.3] - 2026-12-11
 

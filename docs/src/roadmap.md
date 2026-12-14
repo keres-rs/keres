@@ -41,7 +41,8 @@ compatibility or convenience.
   versions stable and document the long-term compatibility promise.
 - **Operational hardening.** The crash-injection matrix covers add, replace,
   remove, rename, batch, directory add, compaction, rotation, migration, and
-  recovery on Linux. Extend it to cross-platform filesystem runs.
+  recovery on Linux, macOS, and Windows. Behavior on network and FUSE
+  filesystems still needs characterization.
 
 ## Explicitly out of scope
 

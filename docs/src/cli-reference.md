@@ -20,12 +20,17 @@ keres 0.7.1
 |---|---|
 | `--password-file <PATH>` | Read the password from the first line of `PATH` |
 | `--password-stdin` | Read the password from the first line of standard input |
+| `--recipient-key <PATH>` | Unlock data commands with an X25519 private key file |
 | `-h`, `--help` | Print help |
 | `-V`, `--version` | Print the version |
 
-`--password-file` and `--password-stdin` conflict. Both are global and may be
-placed before or after the subcommand. If neither is given, the CLI uses
-`KERES_PASSWORD`, then an interactive prompt.
+`--password-file`, `--password-stdin`, and `--recipient-key` conflict. All are
+global and may be placed before or after the subcommand. Without an explicit
+source the CLI uses `KERES_PASSWORD`, then an interactive prompt.
+`--recipient-key` applies to `add`, `replace`, `rename`, `remove`, `list`,
+`extract`, `padding`, and `verify`. Commands that change credentials
+(`change-password`, `rotate`, `erase`, `migrate`, `keyslot`, `recovery`) and
+single-file commands reject it.
 
 ## Environment variables
 
@@ -165,9 +170,9 @@ keres rotate <VAULT> [--force]
 ```
 
 Deep rotation: generates a fresh master key, re-encrypts every entry, rewrites
-the index, collapses the vault to one keyslot under the new password, and
-removes any recovery kit. The vault is left locked. Asks for confirmation on
-a terminal; requires `--force` otherwise.
+the index, collapses the vault to one keyslot under the new password, discards
+all X25519 recipients, and removes any recovery kit. The vault is left locked.
+Asks for confirmation on a terminal; requires `--force` otherwise.
 
 ### `keres erase`
 
@@ -176,8 +181,9 @@ keres erase <VAULT> <NAME> [--force]
 ```
 
 Removes one entry and performs a deep rotation in a single journaled commit.
-Survivors are re-encrypted under a fresh master key. Other keyslots and the
-recovery kit are removed. Leaves the vault locked under a new password.
+Survivors are re-encrypted under a fresh master key. Other keyslots, all
+recipients, and the recovery kit are removed. Leaves the vault locked under a
+new password.
 
 ### `keres migrate`
 
@@ -208,7 +214,8 @@ keres recovery use <VAULT>
 ```
 
 Prompts for the recovery code, validates it against the encrypted index, sets
-a new password, and consumes the kit. Additional keyslots are lost.
+a new password, and consumes the kit. Additional keyslots and all recipients
+are lost.
 
 ## Keyslot commands
 
@@ -238,6 +245,50 @@ keres keyslot remove <VAULT> <SLOT>
 Revokes a slot. Prompts for a passphrase from a slot that will remain, so a
 mistyped target cannot remove the only credential. The last slot cannot be
 removed.
+
+## Recipient commands
+
+A recipient is an X25519 key pair. Recipient public keys use the `keres1…`
+encoding; private keys use the distinct `keres-secret1…` encoding.
+
+### `keres recipient generate`
+
+```text
+keres recipient generate [--out <PATH>] [--force]
+```
+
+Generates a key pair. With `--out`, writes the private key to `PATH` with
+owner-only permissions on Unix and prints the public key. Without `--out`,
+prints both; the private key is shown only that once. `--force` replaces an
+existing output file. On Unix, `--recipient-key` refuses to read a key file
+that is readable by group or others.
+
+### `keres recipient add`
+
+```text
+keres recipient add <VAULT> --public-key <KEY> [--label <TEXT>]
+```
+
+Wraps the vault master key to the recipient's public key, authorized by a
+password keyslot. The label is plaintext and must not contain secrets.
+
+### `keres recipient list`
+
+```text
+keres recipient list <VAULT>
+```
+
+Lists recipient ids, labels, and public keys. No password required.
+
+### `keres recipient remove`
+
+```text
+keres recipient remove <VAULT> <ID>
+```
+
+Revokes one recipient wrapping, authorized by a password. This is
+forward-looking: run `keres rotate` afterwards to invalidate anyone who
+already copied `vault.config`, then re-add the recipients that should remain.
 
 ## Single-file commands
 

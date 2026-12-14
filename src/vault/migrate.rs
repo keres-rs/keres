@@ -3,8 +3,8 @@
 //! Legacy blobs are addressed and authenticated by their vault-relative path
 //! (`SHA256(master || path)`), while the current format binds each blob to a
 //! random 128-bit entry ID. An upgrade therefore cannot move ciphertext; it
-//! re-encrypts every entry under a fresh ID and object salt, then swaps in a
-//! v3 manifest atomically.
+//! re-encrypts every entry under a fresh ID and object salt, then swaps in the
+//! current manifest atomically.
 //!
 //! Crash safety follows the same rule as ordinary writes: new blobs are
 //! written first, the manifest is committed last. A failure before the

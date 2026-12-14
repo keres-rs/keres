@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! vault/
-//! |-- vault.config        encrypted master key + KDF parameters (v3 JSON)
+//! |-- vault.config        encrypted master key + KDF parameters (v4 JSON)
 //! |-- vault.lock          advisory inter-process lock (empty)
 //! +-- d/
 //!     |-- .manifest.enc   encrypted snapshot of the index
@@ -49,6 +49,7 @@ pub(crate) mod lock;
 pub(crate) mod manifest;
 pub(crate) mod migrate;
 pub(crate) mod reader;
+mod recipient;
 pub(crate) mod recovery;
 pub(crate) mod rotation;
 pub(crate) mod walk;
@@ -56,6 +57,7 @@ pub(crate) mod walk;
 pub use keystore::KeyslotInfo;
 pub use migrate::MigrationReport;
 pub use reader::EntryReader;
+pub use recipient::{RecipientInfo, RecipientKey, RecipientPublicKey};
 pub use recovery::RecoveryCode;
 pub use rotation::RotationReport;
 
@@ -628,6 +630,31 @@ impl Vault {
         self.keystore.unlock(password, &config)
     }
 
+    /// Unlocks the vault with an X25519 recipient private key.
+    ///
+    /// The key must match a recipient slot added with
+    /// [`Vault::add_recipient`]. A wrong key or a tampered wrapping reports
+    /// [`Error::Authentication`], exactly like a wrong password.
+    ///
+    /// ```no_run
+    /// let key = keres::RecipientKey::generate();
+    /// let mut vault = keres::Vault::new("secrets".into());
+    /// vault.unlock_recipient(&key)?;
+    /// # Ok::<(), keres::Error>(())
+    /// ```
+    pub fn unlock_recipient(&mut self, key: &RecipientKey) -> Result<()> {
+        if !self.exists() {
+            return Err(Error::VaultNotFound);
+        }
+        let _lock = self.lock_shared()?;
+        if self.keystore.is_unlocked() {
+            return Err(Error::VaultUnlocked);
+        }
+        let config = self.load_config()?;
+        let master = config.unwrap_master_key_with_recipient(key)?;
+        self.keystore.adopt(master)
+    }
+
     /// Scrubs the master key from memory.
     pub fn lock(&mut self) {
         self.keystore.lock();
@@ -1173,6 +1200,7 @@ impl Vault {
 
         let config = self.load_config()?;
         let discarded = config.slot_ids().len().saturating_sub(1);
+        let discarded_recipients = config.recipient_count();
         let kdf = config.kdf_params();
         let new_master = Key::generate();
         let new_config = VaultConfig::new(&new_master, new_password, kdf)?;
@@ -1182,6 +1210,7 @@ impl Vault {
             &new_master,
             &new_config,
             discarded,
+            discarded_recipients,
             &removed,
         )?;
 
@@ -1286,11 +1315,12 @@ impl Vault {
 
     /// Upgrades a vault written by 0.5.x (manifest v2) to the current format.
     ///
-    /// Every entry is re-encrypted under a fresh stable ID and the v3 manifest
-    /// is committed atomically. The password and master key are unchanged:
-    /// this is a format upgrade, not key rotation. A failure before that
-    /// commit leaves the legacy vault readable: either run migration again,
-    /// or reclaim any unreferenced blobs with [`Vault::prune_orphans`].
+    /// Every entry is re-encrypted under a fresh stable ID and the current
+    /// manifest is committed atomically. The password, master key, other
+    /// keyslots, and recipients are unchanged: this is a format upgrade, not
+    /// key rotation. A failure before that commit leaves the legacy vault
+    /// readable: either run migration again, or reclaim any unreferenced
+    /// blobs with [`Vault::prune_orphans`].
     ///
     /// Fails with [`Error::Operation`] if the vault already uses the current
     /// format.
@@ -1355,7 +1385,7 @@ impl Vault {
     /// success the config is re-wrapped under `new_password` and the recovery
     /// kit is consumed (deleted) so the code cannot be replayed. The vault is
     /// left locked. Recovery writes a fresh single-slot config: any additional
-    /// keyslots are lost and must be re-added.
+    /// keyslots and all X25519 recipients are lost and must be re-added.
     ///
     /// ```no_run
     /// use keres::Vault;
@@ -1421,6 +1451,86 @@ impl Vault {
         }
         let _lock = self.lock_shared()?;
         Ok(self.load_config()?.slot_ids())
+    }
+
+    /// Lists the vault's X25519 recipients.
+    ///
+    /// Ids, labels, and public keys are plaintext metadata in `vault.config`,
+    /// so this needs no password. Private keys are never exposed.
+    ///
+    /// ```no_run
+    /// let vault = keres::Vault::new("secrets".into());
+    /// for recipient in vault.recipients()? {
+    ///     println!("{} {}", recipient.id, recipient.public_key);
+    /// }
+    /// # Ok::<(), keres::Error>(())
+    /// ```
+    pub fn recipients(&self) -> Result<Vec<RecipientInfo>> {
+        if !self.exists() {
+            return Err(Error::VaultNotFound);
+        }
+        let _lock = self.lock_shared()?;
+        Ok(self.load_config()?.recipient_infos())
+    }
+
+    /// Grants a recipient access by wrapping the master key to `public`.
+    ///
+    /// `existing_password` must unlock a password keyslot. The recipient's
+    /// private key is not needed and never reaches this process. The optional
+    /// label is stored in plaintext and must not contain secrets.
+    ///
+    /// Recipients are additive: at least one password keyslot always remains,
+    /// and recipient keys cannot change the credential set.
+    ///
+    /// ```no_run
+    /// let key = keres::RecipientKey::generate();
+    /// let mut vault = keres::Vault::new("secrets".into());
+    /// let info = vault.add_recipient("owner pass", &key.public_key(), Some("laptop"))?;
+    /// println!("added recipient {}", info.id);
+    /// # Ok::<(), keres::Error>(())
+    /// ```
+    pub fn add_recipient(
+        &mut self,
+        existing_password: &str,
+        public: &RecipientPublicKey,
+        label: Option<&str>,
+    ) -> Result<RecipientInfo> {
+        if !self.exists() {
+            return Err(Error::VaultNotFound);
+        }
+        let _lock = self.lock_exclusive()?;
+        let config = self.load_config()?;
+        let master = config.unwrap_master_key(existing_password)?;
+        let (new_config, info) = config.add_recipient(&master, existing_password, public, label)?;
+        self.write_config(&new_config)?;
+        Ok(info)
+    }
+
+    /// Revokes a recipient by id, authorized by a password.
+    ///
+    /// Stored data is untouched, so this is forward-looking revocation: anyone
+    /// who already copied `vault.config` and the ciphertext still has the
+    /// master key. Run [`Vault::rotate`] afterwards to cryptographically
+    /// invalidate them, then re-add the recipients that should remain.
+    ///
+    /// ```no_run
+    /// let mut vault = keres::Vault::new("secrets".into());
+    /// vault.remove_recipient("0123456789abcdef", "owner pass")?;
+    /// # Ok::<(), keres::Error>(())
+    /// ```
+    pub fn remove_recipient(&mut self, recipient_id: &str, password: &str) -> Result<()> {
+        if !self.exists() {
+            return Err(Error::VaultNotFound);
+        }
+        let _lock = self.lock_exclusive()?;
+        let config = self.load_config()?;
+        config.unwrap_master_key(password)?;
+        let target = config
+            .recipient_index(recipient_id)
+            .ok_or_else(|| Error::Operation(format!("no recipient with id {recipient_id:?}")))?;
+        let new_config = config.remove_recipient(target)?;
+        self.write_config(&new_config)?;
+        Ok(())
     }
 
     /// Adds a keyslot: a new passphrase that unlocks the same master key.
@@ -1543,6 +1653,7 @@ impl Vault {
         let config = self.load_config()?;
         let (old_master, _) = config.unlock(old_password)?;
         let discarded_keyslots = config.slot_ids().len().saturating_sub(1);
+        let discarded_recipients = config.recipient_count();
         let kdf = config.kdf_params();
 
         let new_master = Key::generate();
@@ -1553,6 +1664,7 @@ impl Vault {
             &new_master,
             &new_config,
             discarded_keyslots,
+            discarded_recipients,
             &std::collections::HashSet::new(),
         )?;
 
@@ -1730,20 +1842,33 @@ impl Vault {
         self.verify_with_lock(password)
     }
 
+    /// Verifies every entry using the already-unlocked master key.
+    ///
+    /// This is the recipient-friendly counterpart to [`Vault::verify`]: it
+    /// does not prompt for or accept a password. Returns
+    /// [`Error::VaultLocked`] if the vault has not been unlocked.
+    pub fn verify_unlocked(&mut self) -> Result<IntegrityReport> {
+        if !self.exists() {
+            return Err(Error::VaultNotFound);
+        }
+        let _lock = self.lock_shared()?;
+        self.verify_unlocked_inner()
+    }
+
     /// Verifies with the caller already holding a vault lock.
     fn verify_with_lock(&mut self, password: &str) -> Result<IntegrityReport> {
         let was_unlocked = self.is_unlocked();
         if !was_unlocked {
             self.unlock_inner(password)?;
         }
-        let result = self.verify_unlocked();
+        let result = self.verify_unlocked_inner();
         if !was_unlocked {
             self.lock();
         }
         result
     }
 
-    fn verify_unlocked(&mut self) -> Result<IntegrityReport> {
+    fn verify_unlocked_inner(&mut self) -> Result<IntegrityReport> {
         let master = self.require_unlocked()?;
         let all = manifest::load(&self.path, &master)?;
 

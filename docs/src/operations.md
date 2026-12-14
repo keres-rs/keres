@@ -6,12 +6,12 @@ operations are deliberately destructive.
 
 ## Password changes versus key rotation
 
-| Operation | What changes | Stored ciphertext | Other keyslots | Recovery kit | Cost |
-|---|---|---|---|---|---|
-| Change password | The wrapped master key in one keyslot | Untouched | Keep working | Keep working | One Argon2id derivation |
-| Deep rotation | A new master key and config | Re-encrypted | Revoked | Removed | Reads and rewrites every entry |
-| Erase | New master key; one entry removed | Survivors re-encrypted | Revoked | Removed | Full rotation |
-| Migration | Manifest v2 → current with fresh entry IDs | Re-encrypted | Kept | Kept | Reads and rewrites every entry |
+| Operation | What changes | Stored ciphertext | Other keyslots | Recipients | Recovery kit | Cost |
+|---|---|---|---|---|---|---|
+| Change password | The wrapped master key in one keyslot | Untouched | Keep working | Keep working | Keep working | One Argon2id derivation |
+| Deep rotation | A new master key and config | Re-encrypted | Revoked | Revoked | Removed | Reads and rewrites every entry |
+| Erase | New master key; one entry removed | Survivors re-encrypted | Revoked | Revoked | Removed | Full rotation |
+| Migration | Manifest v2 → current with fresh entry IDs | Re-encrypted | Kept | Kept | Kept | Reads and rewrites every entry |
 
 Changing a password is cheap and should be the default. Rotate only when the
 data key itself may be compromised, or when policy requires periodic
@@ -51,6 +51,53 @@ Rules enforced by the CLI and library:
 
 Slot ids and the slot count are plaintext metadata in `vault.config`. The
 passphrases and master key are not.
+
+## Recipients
+
+A recipient is an X25519 key pair. Wrapping the master key to the recipient's
+**public** key grants access without copying a passphrase; the private key
+never enters the vault or the owner's machine.
+
+```console
+$ keres recipient generate --out alice.key
+Private key written to alice.key (keep it secret; it is not stored in the vault).
+Recipient public key:
+  keres1d238f118975c9a49f02231d966addcf1f68e6cd8c5039e912d01a7b0cc66a14e
+
+$ keres recipient add personal --public-key keres1d238f118975c9a49f02231d966addcf1f68e6cd8c5039e912d01a7b0cc66a14e --label alice-laptop
+Authorizing vault password:
+Added recipient 44abd495e8bbe5d7.
+
+$ keres recipient list personal
+ID                   LABEL                    PUBLIC KEY
+--------------------------------------------------------------------------------------------------------------
+44abd495e8bbe5d7     alice-laptop             keres1d238f118975c9a49f02231d966addcf1f68e6cd8c5039e912d01a7b0cc66a14e
+```
+
+Alice can now use the vault without a passphrase:
+
+```console
+$ keres --recipient-key alice.key list personal
+$ keres --recipient-key alice.key extract personal notes.txt ./notes.txt
+```
+
+Rules enforced by the CLI and library:
+
+- At least one password keyslot always remains; recipients are additive and
+  cannot become the only credential.
+- Adding or removing a recipient requires an authorizing password. A recipient
+  key unlocks data but cannot change the credential set.
+- Ids, labels, and public keys are plaintext metadata. Never put secrets in a
+  label.
+- Removing a recipient is forward-looking. Run `keres rotate` afterwards to
+  invalidate anyone who already copied `vault.config`, then re-add the
+  recipients that should remain.
+
+Deep rotation, erasure, and recovery replace the master key and therefore
+discard every recipient wrapping. Re-add recipients afterwards. Migration
+rewrites the manifest under the same master key and keeps recipients. The
+[multi-recipient design note](./multi-recipient.md) documents the exact
+construction.
 
 ### Revocation is not rotation
 
@@ -104,8 +151,8 @@ Recovery:
 3. writes a fresh single-slot `vault.config` under the new password;
 4. deletes the kit so the code cannot be replayed.
 
-Any additional keyslots are lost and must be re-added. If both the password
-and the recovery code are lost, the vault is unrecoverable.
+Any additional keyslots and all recipients are lost and must be re-added. If
+both the password and the recovery code are lost, the vault is unrecoverable.
 
 The code is a second offline guessing target. It is 160 bits plus Argon2id,
 which makes exhaustive search infeasible, but it must still be handled like a
@@ -122,12 +169,13 @@ when:
 
 ```console
 $ keres rotate personal
-Rotate vault 'personal'? Every entry is re-encrypted under a fresh master key; 2 other keyslots will be revoked and the recovery kit will be deleted; the vault is left locked under the new password. [y/N] y
+Rotate vault 'personal'? Every entry is re-encrypted under a fresh master key; 2 other keyslots will be revoked and 1 recipient will be revoked and the recovery kit will be deleted; the vault is left locked under the new password. [y/N] y
 Current password:
 New password:
 Confirm new password:
 Rotated: re-encrypted 42 entries (1.2 GB).
 Revoked 2 other keyslots.
+Revoked 1 recipient; re-add them with `keres recipient add`.
 Removed the old recovery kit; create a new one with `keres recovery create`.
 The vault is locked; unlock it with the new password.
 ```
@@ -136,7 +184,7 @@ Consequences:
 
 - All entries are re-encrypted under a fresh master key.
 - The vault ends up with exactly one keyslot, under the new password.
-- Other keyslots stop working.
+- Other keyslots and all recipients stop working.
 - Any recovery kit is removed; create a new one afterwards.
 - The vault is left locked.
 - The operation can take a long time and temporarily needs extra disk space
