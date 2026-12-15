@@ -58,6 +58,8 @@ pub struct RotationReport {
     pub bytes: u64,
     /// Keyslots dropped because they wrapped the old master key.
     pub discarded_keyslots: usize,
+    /// X25519 recipients dropped because they wrapped the old master key.
+    pub discarded_recipients: usize,
     /// Whether a recovery kit wrapping the old master key was removed.
     pub recovery_kit_removed: bool,
 }
@@ -84,6 +86,8 @@ pub(crate) fn pending(vault_dir: &Path) -> bool {
 /// The caller holds the exclusive vault lock and has already unwrapped
 /// `old_master` and built a single-slot `new_config` around `new_master`.
 /// `discarded_keyslots` is the number of old slots that cannot survive.
+/// `discarded_recipients` is the number of old X25519 wrappings that cannot
+/// survive.
 /// Names in `removed` are omitted from the new index (used by
 /// [`crate::Vault::erase`] to make removal and rotation a single commit).
 pub(crate) fn run(
@@ -92,6 +96,7 @@ pub(crate) fn run(
     new_master: &Key,
     new_config: &VaultConfig,
     discarded_keyslots: usize,
+    discarded_recipients: usize,
     removed: &HashSet<String>,
 ) -> Result<RotationReport> {
     let (old_files, padding) = manifest::load_with_padding(vault_dir, old_master)?;
@@ -99,6 +104,7 @@ pub(crate) fn run(
     let mut new_files = ManifestMap::new();
     let mut report = RotationReport {
         discarded_keyslots,
+        discarded_recipients,
         ..RotationReport::default()
     };
 

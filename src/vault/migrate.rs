@@ -3,8 +3,8 @@
 //! Legacy blobs are addressed and authenticated by their vault-relative path
 //! (`SHA256(master || path)`), while the current format binds each blob to a
 //! random 128-bit entry ID. An upgrade therefore cannot move ciphertext; it
-//! re-encrypts every entry under a fresh ID and object salt, then swaps in a
-//! v3 manifest atomically.
+//! re-encrypts every entry under a fresh ID and object salt, then swaps in the
+//! current manifest atomically.
 //!
 //! Crash safety follows the same rule as ordinary writes: new blobs are
 //! written first, the manifest is committed last. A failure before the
@@ -67,6 +67,10 @@ pub(crate) fn run(vault_dir: &Path, master: &Key, lock: VaultLock) -> Result<Mig
             is_directory: old.is_directory,
             children: old.children.clone(),
             content_hash: None,
+            // Legacy manifests carry no mode/mtime. The migrated entries keep
+            // the private extraction defaults.
+            mode: None,
+            modified: None,
         };
 
         if old.is_directory {
@@ -243,6 +247,8 @@ pub(crate) fn seed_legacy_vault(
                 is_directory: data.is_none(),
                 children: None,
                 content_hash: None,
+                mode: None,
+                modified: None,
             },
         );
     }

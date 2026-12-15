@@ -19,8 +19,10 @@ and creates the GitHub release.
 
 1. **Update the version.** Bump `[workspace.package].version` and run
    `cargo update --workspace` if needed.
-2. **Update the changelog.** Add an entry to `CHANGELOG.md` describing user
-   impact, format changes, and upgrade notes.
+2. **Update the changelog.** Add a `## [<version>] - YYYY-MM-DD` section to
+   `CHANGELOG.md` describing user impact, format changes, and upgrade notes.
+   The release job publishes this section as the GitHub release body, and
+   fails if it is missing, undated, or empty.
 3. **Run the gates.**
 
    ```console
@@ -32,6 +34,7 @@ and creates the GitHub release.
    $ cargo semver-checks --package keres
    $ cargo publish --dry-run --locked -p keres
    $ mdbook build docs
+   $ python3 -m unittest discover -s packaging -p 'test_*.py'
    ```
 
    The release workflow also runs `cargo-semver-checks`. It derives the
@@ -64,8 +67,11 @@ and creates the GitHub release.
    attestation.
 6. Renders Homebrew, Scoop, and winget manifests from the archives, embedding
    each archive's SHA-256 (see `packaging/`).
-7. Creates the GitHub release with the archives, per-file checksums, an
-   aggregate `SHA256SUMS`, the desktop archives, and a Linux GUI AppImage.
+7. Generates release notes from the matching changelog section, adds
+   installation, download-verification, documentation, and contributor
+   sections, then creates the GitHub release with the archives, per-file
+   checksums, an aggregate `SHA256SUMS`, the desktop archives, and a Linux GUI
+   AppImage.
 8. Pushes the rendered Homebrew and Scoop manifests into their channel
    repositories when `PACKAGING_TOKEN` is configured (see
    [Package channels](#package-channels)).
@@ -166,12 +172,48 @@ mainly for people downloading an archive directly.
 ## Supported versions
 
 Keres is pre-1.0. Security fixes are applied to the latest published release
-(currently the 0.8.x line). Only the current container format is supported;
+(currently the 0.9.x line). Only the current container format is supported;
 legacy formats must be decrypted with the release that wrote them. A 0.5.x
 vault can be upgraded in place with `keres migrate`.
 
 ## Release notes
 
-`CHANGELOG.md` is the source of truth for user-visible changes. The GitHub
-release should summarize upgrade notes and link to the changelog rather than
-duplicating it.
+`CHANGELOG.md` is the source of truth for user-visible changes. The
+`github-release` job runs `packaging/release_notes.py`, which extracts the
+section for the release version and wraps it in a consistent release body:
+
+- a title, release date, and short project description;
+- the reviewed changelog section, grouped by `Added`, `Changed`, `Fixed`, and
+  `Security`;
+- library, CLI, binary, and package-manager installation commands;
+- `SHA256SUMS` and build-provenance verification steps;
+- a `Contributors` section listing commit authors between the previous and
+  current tags, with bot accounts removed and duplicates collapsed;
+- links to the documentation, the full changelog, and the comparison against
+  the previous tag.
+
+The job fails when the section is missing, undated, or empty. This is
+deliberate: a release must not fall back to an auto-generated pull-request
+list. Preview the body for the current workspace version with:
+
+```console
+$ python3 packaging/release_notes.py --version 0.9.0 --tag v0.9.0
+```
+
+The generator and collector have unit tests in
+`packaging/test_release_notes.py` and `packaging/test_contributors.py`; CI also
+generates notes for the current version so a version bump without a changelog
+entry is caught before release.
+
+Contributors are collected by `packaging/contributors.py` through the GitHub
+compare API. The workflow passes the previous tag from the changelog and the
+current release tag, removes bots, and deduplicates authors. Collection is
+advisory: if GitHub is unavailable the release still proceeds, and the
+`Contributors` section is omitted rather than failing the release. Preview both
+steps locally with:
+
+```console
+$ python3 packaging/contributors.py --version 0.9.0 --output /tmp/contributors.json
+$ python3 packaging/release_notes.py --version 0.9.0 \
+    --contributors /tmp/contributors.json
+```

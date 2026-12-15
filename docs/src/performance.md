@@ -24,10 +24,11 @@ benchmarks on your own hardware before sizing an operation.
 - **Argon2id sets the floor for small operations.** Every password-based
   unlock or `.krs` encryption pays the full KDF cost. That cost is the
   brute-force defense; do not lower it casually.
-- **Bulk throughput is single-threaded.** 64 KiB chunks and per-record AAD
-  construction are cheap, but chunks are processed sequentially. A parallel
-  pipeline is on the roadmap and can be added without changing the format,
-  because chunks are independent.
+- **Bulk throughput uses a bounded worker pipeline.** Chunks are independent,
+  so up to eight workers seal or open them concurrently while the collector
+  restores order. The format is unchanged. Single-chunk objects skip the
+  workers to avoid thread-startup cost; memory stays around 1 MiB per active
+  stream.
 - **Vault operations batch well.** Unlock once, then add many entries. After
   unlock, per-entry work is essentially AES plus filesystem writes.
 - **`verify` is cheaper than a full rotation** because it does not rewrite

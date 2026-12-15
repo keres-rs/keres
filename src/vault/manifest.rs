@@ -38,7 +38,73 @@ const HASH_LEN: usize = 32;
 const MAX_MANIFEST_LEN: u64 = 64 * 1024 * 1024;
 
 /// Current manifest schema version (inside the authenticated payload).
-pub(crate) const MANIFEST_VERSION: u32 = 3;
+pub(crate) const MANIFEST_VERSION: u32 = 4;
+
+/// Manifest version written before entry mode/mtime existed.
+const MANIFEST_VERSION_PRE_METADATA: u32 = 3;
+
+/// A filesystem modification time stored as Unix seconds plus nanoseconds.
+///
+/// The pair is normalized so `secs + nanos / 1e9` is the actual time even for
+/// timestamps before the Unix epoch (`secs` is negative and `nanos` is still
+/// in `0..1_000_000_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileTimestamp {
+    /// Whole seconds since the Unix epoch, floored.
+    pub secs: i64,
+    /// Nanoseconds within `secs`.
+    pub nanos: u32,
+}
+
+impl FileTimestamp {
+    /// Converts a [`std::time::SystemTime`] into the on-disk representation.
+    pub(crate) fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
+        use std::time::UNIX_EPOCH;
+
+        match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => Some(Self {
+                secs: i64::try_from(after.as_secs()).ok()?,
+                nanos: after.subsec_nanos(),
+            }),
+            Err(before) => {
+                let before = before.duration();
+                let secs = i64::try_from(before.as_secs()).ok()?;
+                if before.subsec_nanos() == 0 {
+                    Some(Self {
+                        secs: -secs,
+                        nanos: 0,
+                    })
+                } else {
+                    Some(Self {
+                        secs: secs.checked_neg()?.checked_sub(1)?,
+                        nanos: 1_000_000_000 - before.subsec_nanos(),
+                    })
+                }
+            }
+        }
+    }
+
+    /// Reconstructs a [`std::time::SystemTime`], or `None` for an invalid pair.
+    pub(crate) fn to_system_time(self) -> Option<std::time::SystemTime> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        if self.nanos >= 1_000_000_000 {
+            return None;
+        }
+        if self.secs >= 0 {
+            UNIX_EPOCH.checked_add(Duration::new(self.secs as u64, self.nanos))
+        } else {
+            let whole = Duration::from_secs(self.secs.unsigned_abs());
+            UNIX_EPOCH
+                .checked_sub(whole)?
+                .checked_add(Duration::from_nanos(u64::from(self.nanos)))
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        self.nanos < 1_000_000_000
+    }
+}
 
 /// Metadata for one vault entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +132,17 @@ pub struct EntryMetadata {
     /// releases before this field existed; those can only be size-checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Unix permission bits (`0o777`) captured from the source.
+    ///
+    /// Special bits (setuid, setgid, sticky) are deliberately not stored or
+    /// restored. `None` means the entry has no recorded mode (for example, an
+    /// entry added from an in-memory reader) and extraction keeps the private
+    /// `0600` default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// Source modification time. `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<FileTimestamp>,
 }
 
 /// The full vault index.
@@ -104,6 +181,8 @@ pub(crate) struct Snapshot {
     files: ManifestMap,
     generation: u64,
     padding: Padding,
+    /// Snapshot schema version, used to force an upgrade on the next write.
+    version: u32,
 }
 
 /// A decoded manifest, tagged by its on-disk schema version.
@@ -111,14 +190,17 @@ pub(crate) enum ManifestContents {
     /// Legacy 0.4/0.5 index: blobs are addressed by entry path and entries
     /// carry no stable ID.
     V2(ManifestMap),
-    /// Current index: every entry carries a stable random ID.
-    V3 {
+    /// Current index: every entry carries a stable random ID; v4 adds optional
+    /// mode/mtime fields.
+    Current {
         /// Full index.
         files: ManifestMap,
         /// Authenticated generation.
         generation: u64,
         /// Authenticated size-padding policy.
         padding: Padding,
+        /// Schema version found in the authenticated payload.
+        version: u32,
     },
 }
 
@@ -197,7 +279,7 @@ fn load_snapshot(vault_dir: &Path, master: &Key) -> Result<(Snapshot, [u8; HASH_
 pub(crate) fn decode(bytes: &[u8], master: &Key) -> Result<ManifestMap> {
     match decode_contents(bytes, master)? {
         ManifestContents::V2(_) => Err(Error::MigrationRequired),
-        ManifestContents::V3 { files, .. } => Ok(files),
+        ManifestContents::Current { files, .. } => Ok(files),
     }
 }
 
@@ -205,14 +287,16 @@ pub(crate) fn decode(bytes: &[u8], master: &Key) -> Result<ManifestMap> {
 fn decode_snapshot(bytes: &[u8], master: &Key) -> Result<Snapshot> {
     match decode_contents(bytes, master)? {
         ManifestContents::V2(_) => Err(Error::MigrationRequired),
-        ManifestContents::V3 {
+        ManifestContents::Current {
             files,
             generation,
             padding,
+            version,
         } => Ok(Snapshot {
             files,
             generation,
             padding,
+            version,
         }),
     }
 }
@@ -236,7 +320,7 @@ pub(crate) fn load_legacy_v2(vault_dir: &Path, master: &Key) -> Result<ManifestM
 
     match decode_contents(&bytes, master)? {
         ManifestContents::V2(files) => Ok(files),
-        ManifestContents::V3 { .. } => Err(Error::Operation(
+        ManifestContents::Current { .. } => Err(Error::Operation(
             "vault already uses the current format".into(),
         )),
     }
@@ -267,7 +351,7 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
         // Legacy entries deserialize with an empty `id`; migration allocates
         // fresh IDs rather than trusting anything on disk.
         2 => Ok(ManifestContents::V2(manifest.files)),
-        MANIFEST_VERSION => {
+        version if version == MANIFEST_VERSION_PRE_METADATA || version == MANIFEST_VERSION => {
             if manifest.files.values().any(|entry| entry.id.is_empty()) {
                 return Err(Error::InvalidVault);
             }
@@ -278,10 +362,17 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
             }) {
                 return Err(Error::InvalidVault);
             }
-            Ok(ManifestContents::V3 {
+            if manifest.files.values().any(|entry| {
+                entry.mode.is_some_and(|mode| mode > 0o777)
+                    || entry.modified.is_some_and(|time| !time.is_valid())
+            }) {
+                return Err(Error::InvalidVault);
+            }
+            Ok(ManifestContents::Current {
                 files: manifest.files,
                 generation: manifest.generation,
                 padding: manifest.padding,
+                version,
             })
         }
         other => Err(Error::UnsupportedVersion(other)),
@@ -341,7 +432,12 @@ fn save_with_limit(
     )?;
 
     let records = log.as_ref().map_or(0, |info| info.next_index);
-    if snapshot.files == *files && snapshot.padding == padding {
+    // A snapshot from an older schema is rewritten on the first write, even if
+    // the logical contents are unchanged. Otherwise the vault would keep
+    // advertising the old version, and a binary that predates the new fields
+    // could append records that silently drop them.
+    let schema_outdated = snapshot.version < MANIFEST_VERSION;
+    if snapshot.files == *files && snapshot.padding == padding && !schema_outdated {
         return Ok((snapshot.generation, records));
     }
 
@@ -351,10 +447,11 @@ fn save_with_limit(
         .as_ref()
         .map_or(snapshot.generation, |info| info.generation);
 
-    // A policy change cannot ride the mutation log: it lives only in the
-    // snapshot, so force a fresh snapshot. Routine log growth compacts too.
+    // A policy or schema change cannot ride the mutation log: both live only
+    // in the snapshot, so force a fresh snapshot. Routine log growth compacts
+    // too.
     let policy_changed = snapshot.padding != padding;
-    if policy_changed || log.as_ref().is_some_and(|info| info.should_compact()) {
+    if policy_changed || schema_outdated || log.as_ref().is_some_and(|info| info.should_compact()) {
         let generation = generation.saturating_add(1);
         let blob = encode_with_limit(files, master, generation, padding, max_len)?;
         index_log::compact(vault_dir, &blob, generation)?;
@@ -565,6 +662,8 @@ mod tests {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode: None,
+            modified: None,
         }
     }
 
@@ -726,5 +825,74 @@ mod tests {
         // The snapshot's authenticated generation advances on compaction.
         let compacted = std::fs::read(path(dir)).unwrap();
         assert_eq!(decode_snapshot(&compacted, &master).unwrap().generation, 2);
+    }
+
+    fn encode_at_version(
+        files: &ManifestMap,
+        master: &Key,
+        generation: u64,
+        padding: Padding,
+        version: u32,
+    ) -> Vec<u8> {
+        let manifest = ManifestFile {
+            version,
+            generation,
+            padding,
+            files,
+        };
+        let json = Zeroizing::new(serde_json::to_vec(&manifest).unwrap());
+        let mut object_salt = [0u8; container::SALT_LEN];
+        crypto::fill_random(&mut object_salt);
+        let kd = KeyDerivation::Hkdf { object_salt };
+        let mut blob = Vec::new();
+        let mut src = Cursor::new(json.as_slice());
+        container::write_container(
+            &mut blob,
+            &kd,
+            None,
+            Some(master),
+            PayloadType::Manifest,
+            b"vault-manifest",
+            Some(&mut src),
+            None,
+            Padding::None,
+            None,
+        )
+        .unwrap();
+        blob
+    }
+
+    #[test]
+    fn first_write_upgrades_a_v3_snapshot_even_without_logical_changes() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        init(dir, &master, Padding::None).unwrap();
+
+        // Replace the fresh v4 snapshot with an otherwise-equivalent v3 one.
+        let files = ManifestMap::new();
+        let legacy = encode_at_version(&files, &master, 1, Padding::None, 3);
+        fsutil::atomic_write(&path(dir), &legacy).unwrap();
+        assert_eq!(
+            decode_snapshot(&legacy, &master).unwrap().version,
+            MANIFEST_VERSION_PRE_METADATA
+        );
+
+        // A no-op save still rewrites the snapshot so the vault advertises v4
+        // before any binary writes; this is what stops an older build from
+        // appending entries that silently drop mode/mtime.
+        save(
+            dir,
+            &files,
+            &master,
+            Padding::None,
+            VaultLock::exclusive(dir).unwrap(),
+        )
+        .unwrap();
+
+        let upgraded = std::fs::read(path(dir)).unwrap();
+        let snapshot = decode_snapshot(&upgraded, &master).unwrap();
+        assert_eq!(snapshot.version, MANIFEST_VERSION);
+        assert_eq!(snapshot.generation, 2);
     }
 }

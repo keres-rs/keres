@@ -13,7 +13,7 @@ or edit `Cargo.toml`:
 
 ```toml
 [dependencies]
-keres = "0.8"
+keres = "0.9"
 ```
 
 The crate currently exposes no optional Cargo features. It requires `std`:

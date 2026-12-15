@@ -94,6 +94,18 @@ struct Cli {
     /// Read the password from the first line of standard input.
     #[arg(long, global = true, conflicts_with = "password_file")]
     password_stdin: bool,
+
+    /// Unlock with an X25519 recipient private key instead of a password.
+    ///
+    /// Applies to data commands such as add, list, extract, and verify.
+    /// Commands that change credentials still require a password.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        conflicts_with_all = ["password_file", "password_stdin"]
+    )]
+    recipient_key: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -148,6 +160,9 @@ enum Commands {
     List {
         /// Vault name (stored in `~/.keres/vaults/<name>`).
         vault: String,
+        /// Include files inside directories.
+        #[arg(short, long)]
+        recursive: bool,
     },
     /// Extract/decrypt a file from the vault.
     Extract {
@@ -222,6 +237,11 @@ enum Commands {
         #[command(subcommand)]
         action: KeyslotCommands,
     },
+    /// Manage X25519 recipients (public-key access).
+    Recipient {
+        #[command(subcommand)]
+        action: RecipientCommands,
+    },
     /// Encrypt a single file.
     Encrypt {
         /// Path to the file to encrypt.
@@ -285,6 +305,42 @@ enum KeyslotCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum RecipientCommands {
+    /// Generate an X25519 recipient key pair.
+    Generate {
+        /// Write the private key to this file (owner-only on Unix).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Overwrite the output file if it already exists.
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Grant a recipient access by wrapping the vault master key.
+    Add {
+        /// Vault name (stored in `~/.keres/vaults/<name>`).
+        vault: String,
+        /// Recipient public key, as printed by `keres recipient generate`.
+        #[arg(long, value_name = "KEY")]
+        public_key: String,
+        /// Optional plaintext label (never put secrets in it).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List recipients (public metadata; no password needed).
+    List {
+        /// Vault name (stored in `~/.keres/vaults/<name>`).
+        vault: String,
+    },
+    /// Revoke a recipient by id.
+    Remove {
+        /// Vault name (stored in `~/.keres/vaults/<name>`).
+        vault: String,
+        /// Recipient id from `keres recipient list`.
+        id: String,
+    },
+}
+
 /// Where the password for this invocation comes from.
 ///
 /// Explicit flags win over `KERES_PASSWORD`, which wins over an interactive
@@ -323,6 +379,92 @@ impl PasswordSource {
 
 fn first_line(text: &str) -> &str {
     text.split(['\n', '\r']).next().unwrap_or("")
+}
+
+/// Reads a recipient private key from a file.
+fn read_recipient_key(path: &Path) -> Result<RecipientKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path).map_err(|e| {
+            Error::Operation(format!("cannot read recipient key {}: {e}", path.display()))
+        })?;
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(Error::Operation(format!(
+                "recipient key {} is readable by other users (mode {:o}); run `chmod 600 {}`",
+                path.display(),
+                mode & 0o777,
+                path.display()
+            )));
+        }
+    }
+    let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+        Error::Operation(format!("cannot read recipient key {}: {e}", path.display()))
+    })?);
+    RecipientKey::parse(first_line(&raw))
+}
+
+/// Opens and unlocks a vault with either a password or a recipient key.
+fn unlock_vault(
+    path: PathBuf,
+    passwords: &PasswordSource,
+    recipient_key: Option<&Path>,
+) -> Result<Vault> {
+    let mut vault = Vault::new(path);
+    if let Some(file) = recipient_key {
+        let key = read_recipient_key(file)?;
+        vault.unlock_recipient(&key)?;
+    } else {
+        let password = passwords.read("Enter vault password")?;
+        vault.unlock(password.as_str())?;
+    }
+    Ok(vault)
+}
+
+/// Rejects `--recipient-key` for commands that need a password credential.
+fn reject_recipient_key(recipient_key: Option<&Path>, why: &str) -> Result<()> {
+    if recipient_key.is_some() {
+        return Err(Error::Operation(format!(
+            "--recipient-key cannot be used here: {why}"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a private key file that only the owner can read, even briefly.
+fn write_private_key(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    if path.exists() {
+        if !force {
+            return Err(Error::Operation(format!(
+                "{} already exists; pass --force to overwrite",
+                path.display()
+            )));
+        }
+        std::fs::remove_file(path).map_err(|e| {
+            Error::Operation(format!(
+                "cannot replace recipient key {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        Error::Operation(format!(
+            "cannot create recipient key {}: {e}",
+            path.display()
+        ))
+    })?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn read_stdin_line() -> Result<Zeroizing<String>> {
@@ -459,15 +601,16 @@ fn main() {
         file: cli.password_file,
         stdin: cli.password_stdin,
     };
-    if let Err(e) = run(cli.command, &passwords) {
+    if let Err(e) = run(cli.command, &passwords, cli.recipient_key.as_deref()) {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
+fn run(command: Commands, passwords: &PasswordSource, recipient_key: Option<&Path>) -> Result<()> {
     match command {
         Commands::Init { vault, padding } => {
+            reject_recipient_key(recipient_key, "creating a vault sets its initial password")?;
             let path = new_vault_path(&vault)?;
             let password = passwords.read("Enter vault password")?;
             let confirm = passwords.read("Confirm password")?;
@@ -480,25 +623,19 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
         }
         Commands::Add { vault, path, name } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let mut v = unlock_vault(dir, passwords, recipient_key)?;
             v.add(&path, name.as_deref())?;
             println!("Added successfully!");
         }
         Commands::Replace { vault, path, name } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let mut v = unlock_vault(dir, passwords, recipient_key)?;
             v.replace(&path, &name)?;
             println!("Replaced successfully!");
         }
         Commands::Rename { vault, from, to } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let mut v = unlock_vault(dir, passwords, recipient_key)?;
             v.rename(&from, &to)?;
             println!("Renamed '{from}' to '{to}'");
         }
@@ -512,18 +649,18 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
                 println!("Aborted.");
                 return Ok(());
             }
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let mut v = unlock_vault(dir, passwords, recipient_key)?;
             v.remove(&name)?;
             println!("Removed successfully!");
         }
-        Commands::List { vault } => {
+        Commands::List { vault, recursive } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
-            let files = v.list()?;
+            let v = unlock_vault(dir, passwords, recipient_key)?;
+            let files = if recursive {
+                v.list_recursive()?
+            } else {
+                v.list()?
+            };
             if files.is_empty() {
                 println!("Vault is empty");
                 return Ok(());
@@ -548,13 +685,15 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
         } => {
             let dir = existing_vault_path(&vault)?;
             refuse_overwrite(&dest, force)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let v = unlock_vault(dir, passwords, recipient_key)?;
             let out = v.extract(&name, &dest)?;
             println!("Extracted to: {}", out.display());
         }
         Commands::ChangePassword { vault } => {
+            reject_recipient_key(
+                recipient_key,
+                "changing a password needs the current password",
+            )?;
             let dir = existing_vault_path(&vault)?;
             let old = passwords.read("Current password")?;
             let new = read_new_password("New password")?;
@@ -567,9 +706,14 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             println!("Password changed successfully!");
         }
         Commands::Rotate { vault, force } => {
+            reject_recipient_key(
+                recipient_key,
+                "rotation replaces the master key and needs the current password",
+            )?;
             let dir = existing_vault_path(&vault)?;
             let v = Vault::new(dir.clone());
             let slots = v.keyslots()?.len();
+            let recipients = v.recipients()?.len();
             let has_kit = v.has_recovery_kit();
             let extra: Vec<String> = [
                 (slots.saturating_sub(1) > 0).then(|| {
@@ -577,6 +721,12 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
                         "{} other keyslot{} will be revoked",
                         slots - 1,
                         if slots == 2 { "" } else { "s" }
+                    )
+                }),
+                (recipients > 0).then(|| {
+                    format!(
+                        "{recipients} recipient{} will be revoked",
+                        if recipients == 1 { "" } else { "s" }
                     )
                 }),
                 has_kit.then(|| "the recovery kit will be deleted".to_string()),
@@ -627,6 +777,17 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
                     }
                 );
             }
+            if report.discarded_recipients > 0 {
+                println!(
+                    "Revoked {} recipient{}; re-add them with `keres recipient add`.",
+                    report.discarded_recipients,
+                    if report.discarded_recipients == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                );
+            }
             if report.recovery_kit_removed {
                 println!(
                     "Removed the old recovery kit; create a new one with `keres recovery create`."
@@ -634,64 +795,152 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             }
             println!("The vault is locked; unlock it with the new password.");
         }
-        Commands::Keyslot { action } => match action {
-            KeyslotCommands::List { vault } => {
-                let dir = existing_vault_path(&vault)?;
-                let slots = Vault::new(dir).keyslots()?;
-                println!("{:<20} NOTE", "SLOT");
-                println!("{}", "-".repeat(60));
-                for slot in slots {
-                    let note = if slot.id == "legacy" {
-                        "legacy config; converted on the next key change"
-                    } else {
-                        ""
-                    };
-                    println!("{:<20} {}", slot.id, note);
+        Commands::Keyslot { action } => {
+            reject_recipient_key(recipient_key, "keyslot management needs a password")?;
+            match action {
+                KeyslotCommands::List { vault } => {
+                    let dir = existing_vault_path(&vault)?;
+                    let slots = Vault::new(dir).keyslots()?;
+                    println!("{:<20} NOTE", "SLOT");
+                    println!("{}", "-".repeat(60));
+                    for slot in slots {
+                        let note = if slot.id == "legacy" {
+                            "legacy config; converted on the next key change"
+                        } else {
+                            ""
+                        };
+                        println!("{:<20} {}", slot.id, note);
+                    }
+                }
+                KeyslotCommands::Add { vault } => {
+                    let dir = existing_vault_path(&vault)?;
+                    let current = passwords.read("Current vault password")?;
+                    let new = read_new_password("New passphrase")?;
+                    if new.as_str() == current.as_str() {
+                        return Err(Error::Operation(
+                            "new passphrase must differ from the current passphrase".into(),
+                        ));
+                    }
+                    let slot = Vault::new(dir).add_keyslot(current.as_str(), new.as_str())?;
+                    println!("Added keyslot {}.", slot.id);
+                    println!(
+                        "Store the new passphrase separately; any keyslot unlocks the same vault."
+                    );
+                }
+                KeyslotCommands::Remove { vault, slot } => {
+                    let dir = existing_vault_path(&vault)?;
+                    let password = passwords.read("Password for a keyslot that will remain")?;
+                    Vault::new(dir).remove_keyslot(&slot, password.as_str())?;
+                    println!("Removed keyslot {slot}.");
                 }
             }
-            KeyslotCommands::Add { vault } => {
-                let dir = existing_vault_path(&vault)?;
-                let current = passwords.read("Current vault password")?;
-                let new = read_new_password("New passphrase")?;
-                if new.as_str() == current.as_str() {
-                    return Err(Error::Operation(
-                        "new passphrase must differ from the current passphrase".into(),
-                    ));
+        }
+        Commands::Recipient { action } => match action {
+            RecipientCommands::Generate { out, force } => {
+                let key = RecipientKey::generate();
+                let public = key.public_key();
+                match out {
+                    Some(path) => {
+                        let mut contents = Zeroizing::new(key.export().as_bytes().to_vec());
+                        contents.push(b'\n');
+                        write_private_key(&path, &contents, force)?;
+                        println!(
+                            "Private key written to {} (keep it secret; it is not stored in the vault).",
+                            path.display()
+                        );
+                        println!("Recipient public key:");
+                        println!("  {public}");
+                    }
+                    None => {
+                        println!(
+                            "Recipient private key (store it securely; it will not be shown again):"
+                        );
+                        println!("  {}", key.export().as_str());
+                        println!("Recipient public key:");
+                        println!("  {public}");
+                    }
                 }
-                let slot = Vault::new(dir).add_keyslot(current.as_str(), new.as_str())?;
-                println!("Added keyslot {}.", slot.id);
+            }
+            RecipientCommands::Add {
+                vault,
+                public_key,
+                label,
+            } => {
+                reject_recipient_key(
+                    recipient_key,
+                    "adding a recipient needs the authorizing password",
+                )?;
+                let dir = existing_vault_path(&vault)?;
+                let public = RecipientPublicKey::parse(&public_key)?;
+                let password = passwords.read("Authorizing vault password")?;
+                let info =
+                    Vault::new(dir).add_recipient(password.as_str(), &public, label.as_deref())?;
+                println!("Added recipient {}.", info.id);
+                println!("Recipient public key: {}", info.public_key);
                 println!(
-                    "Store the new passphrase separately; any keyslot unlocks the same vault."
+                    "The recipient can unlock with their private key; at least one password keyslot remains."
                 );
             }
-            KeyslotCommands::Remove { vault, slot } => {
+            RecipientCommands::List { vault } => {
                 let dir = existing_vault_path(&vault)?;
-                let password = passwords.read("Password for a keyslot that will remain")?;
-                Vault::new(dir).remove_keyslot(&slot, password.as_str())?;
-                println!("Removed keyslot {slot}.");
+                let recipients = Vault::new(dir).recipients()?;
+                if recipients.is_empty() {
+                    println!("No recipients configured.");
+                    return Ok(());
+                }
+                println!("{:<20} {:<24} PUBLIC KEY", "ID", "LABEL");
+                println!("{}", "-".repeat(110));
+                for recipient in recipients {
+                    println!(
+                        "{:<20} {:<24} {}",
+                        recipient.id,
+                        recipient.label.as_deref().unwrap_or("-"),
+                        recipient.public_key
+                    );
+                }
+            }
+            RecipientCommands::Remove { vault, id } => {
+                reject_recipient_key(
+                    recipient_key,
+                    "removing a recipient needs the authorizing password",
+                )?;
+                let dir = existing_vault_path(&vault)?;
+                let password = passwords.read("Authorizing vault password")?;
+                Vault::new(dir).remove_recipient(&id, password.as_str())?;
+                println!("Removed recipient {id}.");
+                println!(
+                    "Removal is forward-looking; run `keres rotate` to invalidate copied configs."
+                );
             }
         },
         Commands::Verify { vault, prune } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
             let mut v = Vault::new(dir);
-            let report = v.verify(password.as_str())?;
+            let report = if recipient_key.is_some() {
+                let unlocked = unlock_vault(v.path().to_path_buf(), passwords, recipient_key)?;
+                v = unlocked;
+                v.verify_unlocked()?
+            } else {
+                let password = passwords.read("Enter vault password")?;
+                v.verify(password.as_str())?
+            };
             let ok = report.missing.is_empty() && report.corrupted.is_empty();
             print_report(&report);
             if !ok {
                 std::process::exit(1);
             }
             if prune {
-                v.unlock(password.as_str())?;
+                if !v.is_unlocked() {
+                    let password = passwords.read("Enter vault password")?;
+                    v.unlock(password.as_str())?;
+                }
                 let removed = v.prune_orphans()?;
                 println!("Pruned {removed} orphaned file(s)");
             }
         }
         Commands::Padding { vault, set } => {
             let dir = existing_vault_path(&vault)?;
-            let password = passwords.read("Enter vault password")?;
-            let mut v = Vault::new(dir);
-            v.unlock(password.as_str())?;
+            let mut v = unlock_vault(dir, passwords, recipient_key)?;
             if let Some(value) = set {
                 let padding = parse_padding(&value)?;
                 v.set_padding(padding)?;
@@ -702,6 +951,10 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             }
         }
         Commands::Erase { vault, name, force } => {
+            reject_recipient_key(
+                recipient_key,
+                "erase rotates the master key and needs the current password",
+            )?;
             let dir = existing_vault_path(&vault)?;
             if !force
                 && !confirm(&format!(
@@ -734,6 +987,7 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             );
         }
         Commands::Migrate { vault, force } => {
+            reject_recipient_key(recipient_key, "migration needs the current password")?;
             let dir = existing_vault_path(&vault)?;
             if !force
                 && !confirm(&format!(
@@ -756,41 +1010,45 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
                 format_size(report.bytes)
             );
         }
-        Commands::Recovery { action } => match action {
-            RecoveryCommands::Create { vault, force } => {
-                let dir = existing_vault_path(&vault)?;
-                let mut v = Vault::new(dir.clone());
-                if v.has_recovery_kit() && !force {
-                    return Err(Error::Operation(format!(
+        Commands::Recovery { action } => {
+            reject_recipient_key(recipient_key, "recovery management needs a password")?;
+            match action {
+                RecoveryCommands::Create { vault, force } => {
+                    let dir = existing_vault_path(&vault)?;
+                    let mut v = Vault::new(dir.clone());
+                    if v.has_recovery_kit() && !force {
+                        return Err(Error::Operation(format!(
                         "vault {vault:?} already has a recovery kit; pass --force to replace it (the old code will stop working)"
                     )));
+                    }
+                    let password = passwords.read("Enter vault password")?;
+                    let code = v.create_recovery_kit(password.as_str())?;
+                    println!("Recovery code (store it offline; it will not be shown again):");
+                    println!("  {}", code.expose());
+                    println!(
+                        "A wrapped copy of the master key was written to {}.",
+                        dir.join("vault.recovery").display()
+                    );
+                    println!("Keep the code separate from the vault: either alone is not enough.");
                 }
-                let password = passwords.read("Enter vault password")?;
-                let code = v.create_recovery_kit(password.as_str())?;
-                println!("Recovery code (store it offline; it will not be shown again):");
-                println!("  {}", code.expose());
-                println!(
-                    "A wrapped copy of the master key was written to {}.",
-                    dir.join("vault.recovery").display()
-                );
-                println!("Keep the code separate from the vault: either alone is not enough.");
-            }
-            RecoveryCommands::Use { vault } => {
-                let dir = existing_vault_path(&vault)?;
-                let code = read_recovery_code()?;
-                let new = read_new_password("New password")?;
-                Vault::new(dir).recover(code.as_str(), new.as_str())?;
-                println!(
+                RecoveryCommands::Use { vault } => {
+                    let dir = existing_vault_path(&vault)?;
+                    let code = read_recovery_code()?;
+                    let new = read_new_password("New password")?;
+                    Vault::new(dir).recover(code.as_str(), new.as_str())?;
+                    println!(
                     "Vault recovered. The recovery kit was consumed; create a new one if needed."
                 );
+                }
             }
-        },
+        }
         Commands::Encrypt {
             input,
             output,
             force,
             padding,
         } => {
+            reject_recipient_key(recipient_key, "single-file encryption uses a password")?;
             if let Some(out) = &output {
                 refuse_overwrite(out, force)?;
             }
@@ -813,6 +1071,7 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
             output,
             force,
         } => {
+            reject_recipient_key(recipient_key, "single-file decryption uses a password")?;
             refuse_overwrite(&output, force)?;
             let password = passwords.read("Enter decryption password")?;
             let original_name = keres::decrypt_file(password.as_str(), &input, &output)?;
@@ -820,4 +1079,194 @@ fn run(command: Commands, passwords: &PasswordSource) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn recipient_key_conflicts_with_password_sources() {
+        for args in [
+            vec![
+                "keres",
+                "--recipient-key",
+                "k",
+                "--password-file",
+                "p",
+                "list",
+                "v",
+            ],
+            vec![
+                "keres",
+                "--recipient-key",
+                "k",
+                "--password-stdin",
+                "list",
+                "v",
+            ],
+        ] {
+            let error = Cli::try_parse_from(args).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn global_recipient_key_can_follow_the_subcommand() {
+        let cli =
+            Cli::try_parse_from(["keres", "list", "personal", "--recipient-key", "alice.key"])
+                .unwrap();
+        assert_eq!(cli.recipient_key.as_deref(), Some(Path::new("alice.key")));
+        assert!(matches!(
+            cli.command,
+            Commands::List {
+                ref vault,
+                recursive: false
+            } if vault == "personal"
+        ));
+    }
+
+    #[test]
+    fn recipient_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "keres",
+            "recipient",
+            "add",
+            "personal",
+            "--public-key",
+            "keres1abc",
+            "--label",
+            "laptop",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recipient {
+                action: RecipientCommands::Add {
+                    ref vault,
+                    ref public_key,
+                    ref label,
+                }
+            } if vault == "personal" && public_key == "keres1abc" && label.as_deref() == Some("laptop")
+        ));
+
+        let cli = Cli::try_parse_from(["keres", "recipient", "list", "personal"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recipient {
+                action: RecipientCommands::List { ref vault }
+            } if vault == "personal"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "keres",
+            "recipient",
+            "remove",
+            "personal",
+            "0123456789abcdef",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recipient {
+                action: RecipientCommands::Remove { ref vault, ref id }
+            } if vault == "personal" && id == "0123456789abcdef"
+        ));
+    }
+
+    #[test]
+    fn recipient_generate_defaults_to_stdout_and_honors_force() {
+        let cli = Cli::try_parse_from(["keres", "recipient", "generate"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recipient {
+                action: RecipientCommands::Generate {
+                    out: None,
+                    force: false
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "keres",
+            "recipient",
+            "generate",
+            "--out",
+            "alice.key",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recipient {
+                action: RecipientCommands::Generate { ref out, force: true }
+            } if out.as_deref() == Some(Path::new("alice.key"))
+        ));
+    }
+
+    #[test]
+    fn recipient_key_is_rejected_by_password_only_helpers() {
+        assert!(reject_recipient_key(None, "why").is_ok());
+        assert!(reject_recipient_key(Some(Path::new("key")), "why").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recipient_key_files_must_not_be_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice.key");
+        let key = RecipientKey::generate();
+        std::fs::write(&path, key.export().as_str()).unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_recipient_key(&path).err().unwrap();
+        assert!(error.to_string().contains("readable by other users"));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parsed = read_recipient_key(&path).unwrap();
+        assert_eq!(parsed.public_key(), key.public_key());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_key_files_are_owner_only_and_never_clobbered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice.key");
+        write_private_key(&path, b"first\n", false).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\n");
+
+        assert!(write_private_key(&path, b"second\n", false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\n");
+
+        write_private_key(&path, b"second\n", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second\n");
+    }
+
+    #[test]
+    fn list_accepts_recursive_and_recipient_key_together() {
+        let cli = Cli::try_parse_from([
+            "keres",
+            "--recipient-key",
+            "alice.key",
+            "list",
+            "personal",
+            "--recursive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::List {
+                ref vault,
+                recursive: true
+            } if vault == "personal"
+        ));
+        assert_eq!(cli.recipient_key.as_deref(), Some(Path::new("alice.key")));
+    }
 }

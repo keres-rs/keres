@@ -115,14 +115,15 @@ vault.lock();
 | Method | Requires unlocked | Notes |
 |---|---|---|
 | `init`, `init_with_padding`, `init_with_options` | no | Creates the vault and leaves it unlocked |
-| `unlock`, `lock` | no | Loads/drops the master key in memory |
+| `unlock`, `unlock_recipient`, `lock` | no | Loads/drops the master key in memory |
 | `add`, `replace`, `add_from_reader`, `replace_from_reader` | yes | Write file entries |
 | `rename`, `remove` | yes | Mutations commit through the index |
 | `add_if`, `replace_if`, `apply_batch` | yes | Conditional or batched mutations |
 | `list`, `extract`, `extract_to_writer`, `open_reader`, `padding`, `version` | yes | Read or inspect the index |
-| `verify` | either | Takes the password; restores the previous lock state |
+| `verify`, `verify_unlocked` | either | `verify` takes a password; `verify_unlocked` uses the current key |
 | `change_password`, `rotate`, `erase`, `migrate`, `recover` | no | Authenticate the password/code passed to them |
-| `keyslots` | no | Slot ids are plaintext metadata |
+| `keyslots`, `recipients` | no | Slot/recipient metadata is plaintext |
+| `add_recipient`, `remove_recipient` | no | Authenticate the password passed to them |
 | `create_recovery_kit` | no | Verifies the password passed to it |
 
 `init_with_options` sets the initial size-padding policy and Argon2id
@@ -167,6 +168,17 @@ for entry in vault.list()? {
         entry.size,
         if entry.is_directory { " (directory)" } else { "" }
     );
+}
+
+// Or flatten the whole tree, including children of directories.
+for entry in vault.list_recursive()? {
+    println!("{}", entry.name);
+}
+
+// `mode` and `modified` are captured from the source when known; extraction
+// restores them. Special permission bits are never stored or restored.
+for entry in vault.list()? {
+    println!("{:?} {:?}", entry.mode, entry.modified);
 }
 
 // Extract a file or a whole directory under `dest`.
@@ -409,6 +421,49 @@ Anyone who already unwrapped the master key with the revoked passphrase keeps
 access to existing ciphertext. Use `rotate` when a passphrase or key may have
 leaked.
 
+## Recipients
+
+X25519 recipients let you grant access to a public key without sharing a
+passphrase. The recipient's private key never leaves their machine; adding a
+recipient only needs the public half and an authorizing password.
+
+```rust
+use keres::{RecipientKey, Vault};
+
+let mut vault = Vault::new("myvault".into());
+
+// The recipient generates this and keeps the private half.
+let alice = RecipientKey::generate();
+let public = alice.public_key();
+
+// The owner enrolls the public key.
+let info = vault.add_recipient("correct horse", &public, Some("laptop"))?;
+println!("added {} ({})", info.id, info.public_key);
+
+// Public metadata; no password required.
+for recipient in vault.recipients()? {
+    println!("{} {:?}", recipient.id, recipient.label);
+}
+
+// The recipient unlocks with their private key.
+vault.lock();
+vault.unlock_recipient(&alice)?;
+
+// Revoke later, authorized by a remaining password.
+vault.remove_recipient(&info.id, "correct horse")?;
+vault.rotate("correct horse", "new password")?; // invalidates copies
+# Ok::<(), keres::Error>(())
+```
+
+`RecipientKey::export` produces a `keres-secret1…` string and
+`RecipientKey::parse` reads it back. Public keys use the distinct `keres1…`
+prefix, so passing one where the other belongs fails instead of silently
+using the wrong key. `rotate`, `erase`, `recover`, and `migrate` replace the
+master key and discard every recipient wrapping; `RotationReport` exposes
+`discarded_recipients`. See the
+[multi-recipient design note](./multi-recipient.md) for the construction and
+revocation caveats.
+
 ## Recovery kit
 
 A recovery kit is a second wrapping of the master key, protected by a
@@ -438,18 +493,18 @@ vault.unlock("new password")?;
 
 Recovery validates the recovered master key against the encrypted index,
 writes a fresh single-slot config, and consumes the kit. Additional keyslots
-are lost and must be re-added. Losing both the password and the code is
-unrecoverable.
+and all recipients are lost and must be re-added. Losing both the password and
+the code is unrecoverable.
 
 ## Password changes, rotation, and erasure
 
 These operations are easy to confuse:
 
-| Operation | Master key | Stored data | Other keyslots | Recovery kit | Final state |
-|---|---|---|---|---|---|
-| `change_password` | unchanged | untouched | untouched | untouched | unchanged |
-| `rotate` | new | re-encrypted | revoked | removed | locked |
-| `erase` | new | survivors re-encrypted, entry omitted | revoked | removed | locked |
+| Operation | Master key | Stored data | Other keyslots | Recipients | Recovery kit | Final state |
+|---|---|---|---|---|---|---|
+| `change_password` | unchanged | untouched | untouched | untouched | untouched | unchanged |
+| `rotate` | new | re-encrypted | revoked | revoked | removed | locked |
+| `erase` | new | survivors re-encrypted, entry omitted | revoked | revoked | removed | locked |
 
 ```rust
 use keres::Vault;
@@ -468,10 +523,11 @@ use keres::Vault;
 let mut vault = Vault::new("myvault".into());
 let report = vault.rotate("old password", "new password")?;
 println!(
-    "re-encrypted {} entries ({} bytes); revoked {} keyslot(s), kit removed: {}",
+    "re-encrypted {} entries ({} bytes); revoked {} keyslot(s) and {} recipient(s), kit removed: {}",
     report.entries,
     report.bytes,
     report.discarded_keyslots,
+    report.discarded_recipients,
     report.recovery_kit_removed
 );
 # Ok::<(), keres::Error>(())

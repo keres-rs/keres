@@ -665,6 +665,8 @@ mod tests {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode: None,
+            modified: None,
         }
     }
 

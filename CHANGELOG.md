@@ -4,7 +4,56 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-14
+
+### Added
+
+- `Vault::list_recursive` returns every entry in path order, including the
+  contents of directories. `keres list --recursive` exposes the same view in
+  the CLI.
+- File and directory permission bits and modification times are captured on
+  `add`/`replace` and restored on `extract`. `EntryInfo` exposes the recorded
+  `mode` and `modified` values. Only the low nine mode bits are stored;
+  setuid, setgid and sticky bits are never preserved.
+- X25519 recipients. `Vault::add_recipient`, `remove_recipient`,
+  `unlock_recipient`, and `recipients` grant read/write access to a public key
+  without sharing a password, and `keres recipient
+  generate|add|list|remove` plus the global `--recipient-key <PATH>` flag
+  expose the same workflow. Recipient wrappings use ephemeral-static X25519,
+  HKDF-SHA256, and AES-256-GCM with AAD binding the recipient id and both
+  public keys; non-contributory exchanges are rejected. At least one password
+  keyslot always remains and recipient keys cannot manage credentials.
+- GitHub releases now use release notes generated from the reviewed changelog
+  section, with installation, download-verification, documentation, and
+  contributor sections. Contributors are collected from the GitHub compare API
+  between the previous and current tags, with bots removed; collection is
+  advisory. A missing, undated, or empty changelog section fails the release
+  instead of publishing auto-generated pull-request titles.
+
+### Changed
+
+- Container chunks are encrypted and decrypted by a bounded ordered worker
+  pipeline (up to eight workers, two chunks in flight per worker). The wire
+  format and authentication are unchanged; output is byte-identical to the
+  sequential engine. Single-chunk objects stay sequential.
+- The vault manifest is now version 4. Version 3 manifests are read normally
+  and upgraded on the first write, even when the logical index is unchanged.
+  Entry metadata added by a newer build cannot be silently dropped by an older
+  one after that upgrade.
+- `vault.config` is now version 4, adding an optional `recipients` table to the
+  existing password keyslots. Version 2 and version 3 configs are read and
+  upgraded on the next key operation. `RotationReport` gains
+  `discarded_recipients`; deep rotation, erasure, and recovery discard every
+  recipient wrapping, while migration keeps them. See the multi-recipient
+  design note.
+
+### Security
+
+- Updated `x25519-dalek` to 3.0.0 and `curve25519-dalek` to 5.1.0, clearing
+  RUSTSEC-2026-0620, a scalar-multiplication arithmetic bug in the AVX-512
+  backend. The X25519 API and the recipient construction are unchanged.
+- Updated `serde`, `serde_core`, and `serde_derive` to 1.0.230, replacing the
+  yanked 1.0.229 releases.
 
 ## [0.8.3] - 2026-12-11
 
@@ -412,6 +461,7 @@ Vaults and `.krs` containers written by 0.7.0 remain readable.
 
 - Pre-0.4 formats are retired; old files are rejected.
 
+[0.9.0]: https://github.com/Keres-rs/keres/compare/v0.8.3...v0.9.0
 [0.7.1]: https://github.com/Keres-rs/keres/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Keres-rs/keres/compare/v0.5.0...v0.7.0
 [0.5.0]: https://github.com/Keres-rs/keres/compare/v0.4.2...v0.5.0

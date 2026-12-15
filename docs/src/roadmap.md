@@ -7,7 +7,7 @@ the work that is finished; completed changes are recorded in
 Anything that weakens an authenticated property will not be accepted for
 compatibility or convenience.
 
-## 0.8.x follow-ups
+## 0.9.x follow-ups
 
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of
@@ -41,7 +41,8 @@ compatibility or convenience.
   versions stable and document the long-term compatibility promise.
 - **Operational hardening.** The crash-injection matrix covers add, replace,
   remove, rename, batch, directory add, compaction, rotation, migration, and
-  recovery on Linux. Extend it to cross-platform filesystem runs.
+  recovery on Linux, macOS, and Windows. Behavior on network and FUSE
+  filesystems still needs characterization.
 
 ## Explicitly out of scope
 

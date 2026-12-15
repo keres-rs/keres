@@ -62,6 +62,9 @@ Vault:
   password ──Argon2id(slot salt, params)──► KEK
            ──AES-GCM-wrap──► master key (vault.config, one wrapping per keyslot)
 
+  X25519(sk_e, pk_recipient) ──HKDF(pk_e ‖ pk_r)──► KEK
+                             ──AES-GCM-wrap──► master key (one wrapping per recipient)
+
   master key ──HKDF(object_salt, identity)──► per-entry content key
              ──HKDF(object_salt, "vault-manifest")──► index content key
 ```
@@ -75,7 +78,8 @@ Properties that follow:
 - **No offline verifier.** There is no password hash to check guesses against;
   each guess costs a full Argon2id run plus GCM verification.
 - **Keyslot revocation is not rotation.** Removing a slot drops one wrapping;
-  the master key stays the same. See [Known limitations](#known-limitations).
+  the master key stays the same. The same caveat applies to removing a
+  recipient. See [Known limitations](#known-limitations).
 
 ## Nonces and associated data
 
@@ -85,6 +89,7 @@ Properties that follow:
 | Padded metadata | `[0xFE; 12]` | `"keres-container-v2/padding"` |
 | Trailer | `[0xFF; 12]` | chunk context ‖ index ‖ `"/trailer"` |
 | Config slot | Random 96-bit nonce | `"keres-vault-config-v3/"` ‖ slot id |
+| Recipient wrapping | Random 96-bit nonce | `"keres-vault-recipient-v1/"` ‖ id ‖ `pk_e` ‖ `pk_r` |
 | Recovery kit | Random 96-bit nonce | `"keres-vault-recovery-v1"` |
 | Index-log record | Random 96-bit nonce | log header bytes ‖ record index |
 
@@ -116,6 +121,24 @@ Slot ids and the slot count are plaintext metadata in `vault.config`. A wrong
 password and a tampered wrapping are both reported as
 `Error::Authentication`.
 
+### Recipients
+
+A recipient wrapping uses ephemeral-static X25519. The owner generates an
+ephemeral key pair, computes `ss = X25519(sk_e, pk_r)`, derives
+`KEK = HKDF-SHA256(ss, salt = pk_e ‖ pk_r, info = "keres-vault-recipient-v1")`,
+and seals the master key with a random nonce. A non-contributory (low-order)
+exchange is rejected at both wrap and open time.
+
+AAD binds the recipient id and both public keys, so a wrapping cannot be
+transplanted to another slot or re-pointed at a different recipient. The
+recipient's private key is never stored in the vault, and it can only unlock
+data commands: adding or removing recipients still requires an authorizing
+password, and at least one password keyslot must remain.
+
+Removing a recipient is forward-looking for the same reason as removing a
+keyslot: anyone who copied `vault.config` keeps the wrapping. Run `rotate` to
+invalidate copied configs.
+
 ### Recovery kits
 
 A recovery kit is an independent wrapping of the master key under a random
@@ -130,7 +153,9 @@ be stored separately and handled like a password.
 ### Rotation and erasure
 
 `rotate` generates a new master key, re-encrypts every entry, and writes a
-fresh single-slot config. `erase` does the same while omitting one entry.
+fresh single-slot config; all recipient wrappings are discarded. `erase` does
+the same while omitting one entry. `recover` and `migrate` also replace the
+master key, so they discard recipients too.
 
 Both are forward-looking. They stop old key material from working against the
 vault from now on, but they cannot revoke ciphertext that an attacker already

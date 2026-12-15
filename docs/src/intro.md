@@ -30,8 +30,8 @@ Both modes use the same authenticated container:
 - an authenticated trailer that records the payload type, original name,
   size, and chunk count.
 
-Vaults add a key hierarchy, an encrypted index, keyslots, and crash-recovery
-journals on top of that container.
+Vaults add a key hierarchy, an encrypted index, password keyslots, optional
+X25519 recipients, and crash-recovery journals on top of that container.
 
 ## Design principles
 
@@ -54,7 +54,7 @@ journals on top of that container.
 
 ## Project status
 
-Keres is **pre-1.0**. The current line is 0.8.x.
+Keres is **pre-1.0**. The current line is 0.9.x.
 
 - The wire format is versioned and covered by committed test vectors.
 - The public Rust API may change between minor releases until 1.0.

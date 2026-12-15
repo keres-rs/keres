@@ -47,7 +47,10 @@ Run it locally with:
 cargo test --features fault-injection --test crash
 ```
 
-CI runs the same command as the `Crash-injection matrix` job.
+CI runs the same command as the `Crash-injection matrix` job on Linux,
+Windows, and macOS. The scenario table is identical on every platform: the
+harness only uses public API calls plus process spawning, copying, and
+`abort`, all of which are portable.
 
 ## Scenarios
 
@@ -62,7 +65,7 @@ CI runs the same command as the `Crash-injection matrix` job.
 | `set_padding` | `keep.txt` | policy change (forces compaction) | snapshot/log pair is consistent; interrupted compaction recovers |
 | `rotate` | `keep.txt`, `target.txt`, a second keyslot, a recovery kit | deep rotation to a new password | one password opens the vault; every entry verifies; kit and journal reach a consistent state |
 | `recover` | `keep.txt`, `target.txt`, a recovery kit | reset the password with the code | data verifies under the old or the recovered password; the kit is consumed only after the config commit |
-| `migrate` | legacy manifest v2 with `keep.txt`, `target.txt` | v2 → v3 upgrade | if the cut-over was not reached, re-running `migrate` preserves the contents; no mixed index |
+| `migrate` | legacy manifest v2 with `keep.txt`, `target.txt` | v2 → current upgrade | if the cut-over was not reached, re-running `migrate` preserves the contents; no mixed index |
 | `add`/`replace`/`remove`/`rename` | — | — | every referenced entry is extracted and compared with its authenticated size and hash |
 
 Verification uses the public API only: `Vault::unlock`, `Vault::verify`,
@@ -91,9 +94,11 @@ Not covered by this harness:
 - **Concurrent writers.** The vault uses an advisory lock; the matrix exercises
   a single writer that dies. Multi-process interleavings are a separate
   concern.
-- **Cross-platform durability differences.** CI runs the matrix on Linux.
-  Windows `MoveFileEx` semantics and macOS `F_FULLFSYNC` behaviour are
-  documented but not crash-injected.
+- **Filesystem-specific durability details.** CI runs the matrix on Linux,
+  Windows, and macOS, so the platform rename and lock code is exercised under
+  real process death. The harness cannot prove that a particular filesystem
+  honors `sync_data`/`sync_all` as documented, and it does not force
+  `F_FULLFSYNC` on macOS; a lying device remains out of scope.
 - **Key material in memory.** `abort()` does not scrub process memory; memory
   hygiene is covered by `zeroize` and code review, not by this harness.
 

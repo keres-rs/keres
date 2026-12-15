@@ -40,14 +40,20 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   crash-safety:
-    name: Crash-injection matrix
-    runs-on: ubuntu-latest
+    name: Crash-injection matrix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Each mutation is replayed with a real process abort at every durable
-      # checkpoint, then the vault is reopened and verified.
+      # checkpoint, then the vault is reopened and verified. Run the same
+      # matrix on every supported OS: lock, rename, fsync and process-death
+      # semantics differ enough that Linux-only coverage is not sufficient.
       - run: cargo test --features fault-injection --test crash --locked
 
   lint:
@@ -66,6 +72,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Test release notes generator
+        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+
+      # A version bump without a matching, non-empty changelog section would
+      # produce an empty GitHub release, so catch that in review.
+      - name: Generate release notes for the current version
+        run: |
+          version=$(python3 -c \
+            'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 packaging/release_notes.py \
+            --version "$version" \
+            --output "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
+
       # Render with placeholder archives so a broken manifest generator fails
       # in review, not during a release.
       - name: Render manifests

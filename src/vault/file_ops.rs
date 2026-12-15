@@ -216,6 +216,8 @@ pub(crate) fn read_entry(
         is_directory: trailer.typ == PayloadType::Directory,
         children: None,
         content_hash: None,
+        mode: None,
+        modified: None,
     })
 }
 
@@ -299,6 +301,8 @@ mod tests {
             is_directory: false,
             children: None,
             content_hash: None,
+            mode: None,
+            modified: None,
         };
         let (_, hash, size) =
             write_entry(vault, &master, "entry", &meta, Some(&src), Padding::None).unwrap();
