@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -150,6 +151,102 @@ class BuildNotesTests(unittest.TestCase):
         )
         self.assertNotIn("compare/", notes)
 
+    def test_includes_contributors_when_provided(self) -> None:
+        notes = release_notes.build_notes(
+            self.section, contributors=["@alice", "@bob"]
+        )
+        self.assertIn("## Contributors", notes)
+        self.assertIn("- @alice", notes)
+        self.assertIn("- @bob", notes)
+
+    def test_omits_contributors_when_empty(self) -> None:
+        notes = release_notes.build_notes(self.section, contributors=[])
+        self.assertNotIn("## Contributors", notes)
+
+
+class LoadContributorsTests(unittest.TestCase):
+    def test_loads_logins_names_deduplicates_and_sorts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "contributors.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "contributors": [
+                            {"login": "bob"},
+                            {"login": "Alice"},
+                            {"login": "alice"},
+                            {"name": "Carol"},
+                            "dave",
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                release_notes.load_contributors(path),
+                ["@alice", "@bob", "Carol", "@dave"],
+            )
+
+    def test_invalid_login_falls_back_to_the_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "contributors.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "contributors": [
+                            {"login": "not a login", "name": "Dave"}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                release_notes.load_contributors(path), ["Dave"]
+            )
+
+    def test_missing_file_is_a_warning(self) -> None:
+        error = StringIO()
+        with redirect_stderr(error):
+            contributors = release_notes.load_contributors(
+                Path("/does/not/exist.json")
+            )
+
+        self.assertEqual(contributors, [])
+        self.assertIn("omitting the contributors section", error.getvalue())
+
+    def test_malformed_file_is_a_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "contributors.json"
+            path.write_text("{not json", encoding="utf-8")
+            error = StringIO()
+
+            with redirect_stderr(error):
+                contributors = release_notes.load_contributors(path)
+
+            self.assertEqual(contributors, [])
+            self.assertIn("could not read", error.getvalue())
+
+    def test_ignores_non_string_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "contributors.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "contributors": [
+                            {"login": 1, "name": 2},
+                            {"login": "alice"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                release_notes.load_contributors(path), ["@alice"]
+            )
+
 
 class NormalizeVersionTests(unittest.TestCase):
     def test_strips_only_a_leading_v(self) -> None:
@@ -183,6 +280,38 @@ class CommandTests(unittest.TestCase):
             self.assertTrue(output.read_text(encoding="utf-8").startswith(
                 "# Keres v1.2.0\n"
             ))
+
+    def test_includes_a_contributors_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            changelog = root / "CHANGELOG.md"
+            changelog.write_text(CHANGELOG, encoding="utf-8")
+            contributors = root / "contributors.json"
+            contributors.write_text(
+                json.dumps(
+                    {"contributors": [{"login": "alice"}]}
+                ),
+                encoding="utf-8",
+            )
+            output = root / "notes.md"
+
+            status = release_notes.main(
+                [
+                    "--version",
+                    "1.2.0",
+                    "--changelog",
+                    str(changelog),
+                    "--contributors",
+                    str(contributors),
+                    "--output",
+                    str(output),
+                ]
+            )
+
+            self.assertEqual(status, 0)
+            self.assertIn(
+                "## Contributors", output.read_text(encoding="utf-8")
+            )
 
     def test_missing_section_returns_a_clean_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

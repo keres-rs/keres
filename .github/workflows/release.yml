@@ -332,6 +332,21 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      # Contributor collection is advisory: an API outage must not block a
+      # release that is otherwise ready. The notes generator omits the section
+      # when this file is missing.
+      - name: Collect contributors
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 packaging/contributors.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$VERSION" \
+            --changelog CHANGELOG.md \
+            --output "$RUNNER_TEMP/contributors.json"
+
       # The reviewed changelog section is the release body. A missing, empty
       # or undated section fails here rather than publishing generic notes.
       - name: Generate release notes
@@ -341,6 +356,7 @@ jobs:
           python3 packaging/release_notes.py \
             --version "$VERSION" \
             --tag "$RELEASE_TAG" \
+            --contributors "$RUNNER_TEMP/contributors.json" \
             --output "$RUNNER_TEMP/release-notes.md"
 
       - uses: actions/download-artifact@v8

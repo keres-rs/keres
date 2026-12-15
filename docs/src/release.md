@@ -68,9 +68,10 @@ and creates the GitHub release.
 6. Renders Homebrew, Scoop, and winget manifests from the archives, embedding
    each archive's SHA-256 (see `packaging/`).
 7. Generates release notes from the matching changelog section, adds
-   installation, download-verification, and documentation links, then creates
-   the GitHub release with the archives, per-file checksums, an aggregate
-   `SHA256SUMS`, the desktop archives, and a Linux GUI AppImage.
+   installation, download-verification, documentation, and contributor
+   sections, then creates the GitHub release with the archives, per-file
+   checksums, an aggregate `SHA256SUMS`, the desktop archives, and a Linux GUI
+   AppImage.
 8. Pushes the rendered Homebrew and Scoop manifests into their channel
    repositories when `PACKAGING_TOKEN` is configured (see
    [Package channels](#package-channels)).
@@ -186,6 +187,8 @@ section for the release version and wraps it in a consistent release body:
   `Security`;
 - library, CLI, binary, and package-manager installation commands;
 - `SHA256SUMS` and build-provenance verification steps;
+- a `Contributors` section listing commit authors between the previous and
+  current tags, with bot accounts removed and duplicates collapsed;
 - links to the documentation, the full changelog, and the comparison against
   the previous tag.
 
@@ -197,6 +200,20 @@ list. Preview the body for the current workspace version with:
 $ python3 packaging/release_notes.py --version 0.9.0 --tag v0.9.0
 ```
 
-The generator has unit tests in `packaging/test_release_notes.py`; CI also
+The generator and collector have unit tests in
+`packaging/test_release_notes.py` and `packaging/test_contributors.py`; CI also
 generates notes for the current version so a version bump without a changelog
 entry is caught before release.
+
+Contributors are collected by `packaging/contributors.py` through the GitHub
+compare API. The workflow passes the previous tag from the changelog and the
+current release tag, removes bots, and deduplicates authors. Collection is
+advisory: if GitHub is unavailable the release still proceeds, and the
+`Contributors` section is omitted rather than failing the release. Preview both
+steps locally with:
+
+```console
+$ python3 packaging/contributors.py --version 0.9.0 --output /tmp/contributors.json
+$ python3 packaging/release_notes.py --version 0.9.0 \
+    --contributors /tmp/contributors.json
+```

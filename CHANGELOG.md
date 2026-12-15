@@ -24,9 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   public keys; non-contributory exchanges are rejected. At least one password
   keyslot always remains and recipient keys cannot manage credentials.
 - GitHub releases now use release notes generated from the reviewed changelog
-  section, with installation, download-verification, and documentation links.
-  A missing, undated, or empty section fails the release instead of publishing
-  auto-generated pull-request titles.
+  section, with installation, download-verification, documentation, and
+  contributor sections. Contributors are collected from the GitHub compare API
+  between the previous and current tags, with bots removed; collection is
+  advisory. A missing, undated, or empty changelog section fails the release
+  instead of publishing auto-generated pull-request titles.
 
 ### Changed
 

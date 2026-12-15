@@ -10,14 +10,18 @@ of publishing generic notes.
 
 Usage:
 
-    python3 packaging/release_notes.py --version 0.9.0 --output notes.md
+    python3 packaging/contributors.py --version 0.9.0 --output contributors.json
+    python3 packaging/release_notes.py --version 0.9.0 \
+        --contributors contributors.json --output notes.md
 
-Write to stdout by omitting --output.
+Write to stdout by omitting --output. The contributors file is optional; when
+it is absent or malformed the notes are still generated without that section.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -31,6 +35,9 @@ _HEADING = re.compile(
     r"^## \[(?P<version>[^\]]+)\](?: - (?P<date>\d{4}-\d{2}-\d{2}))?\s*$"
 )
 _LINK_DEFINITION = re.compile(r"^\[[^\]]+\]:\s+\S+")
+_GITHUB_LOGIN = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+)
 
 
 @dataclass(frozen=True)
@@ -147,7 +154,82 @@ def _changelog_links(section: Section) -> str:
     return "\n".join(links)
 
 
-def build_notes(section: Section, tag: str | None = None) -> str:
+def _escape_markdown(text: str) -> str:
+    """Escape contributor names that did not resolve to a GitHub login."""
+
+    return re.sub(r"([\\`*_{}\[\]()#+.!|>~])", r"\\\1", text)
+
+
+def load_contributors(path: Path) -> list[str]:
+    """Load contributor labels from `contributors.py` output.
+
+    Missing or malformed files are warnings, not release failures. A failed
+    GitHub API call must not block a release that is otherwise ready.
+    """
+
+    if not path.exists():
+        print(
+            f"warning: contributor file {path} is missing; "
+            "omitting the contributors section",
+            file=sys.stderr,
+        )
+        return []
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"warning: could not read contributor file {path}: {exc}; "
+            "omitting the contributors section",
+            file=sys.stderr,
+        )
+        return []
+
+    entries = data.get("contributors") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        print(
+            f"warning: contributor file {path} has no contributor list; "
+            "omitting the contributors section",
+            file=sys.stderr,
+        )
+        return []
+
+    labels: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, str):
+            login = entry
+            name = None
+        elif isinstance(entry, dict):
+            login = entry.get("login")
+            name = entry.get("name")
+        else:
+            continue
+
+        if isinstance(login, str) and login:
+            login = login.strip().lstrip("@").casefold()
+        if isinstance(login, str) and _GITHUB_LOGIN.fullmatch(login):
+            key = login
+            label = f"@{login}"
+        elif isinstance(name, str) and name.strip():
+            name = name.strip()
+            key = name.casefold()
+            label = _escape_markdown(name)
+        else:
+            continue
+
+        if key not in seen:
+            seen.add(key)
+            labels.append((key, label))
+
+    return [label for _, label in sorted(labels)]
+
+
+def build_notes(
+    section: Section,
+    tag: str | None = None,
+    contributors: list[str] | None = None,
+) -> str:
     """Render a complete Markdown release body."""
 
     tag = (tag or f"v{section.version}").strip()
@@ -211,6 +293,14 @@ def build_notes(section: Section, tag: str | None = None) -> str:
             ]
         ),
     ]
+    if contributors:
+        parts.extend(
+            [
+                "## Contributors",
+                "Thank you to everyone who contributed to this release:",
+                "\n".join(f"- {contributor}" for contributor in contributors),
+            ]
+        )
     return "\n\n".join(parts).strip() + "\n"
 
 
@@ -232,6 +322,11 @@ def main(argv: list[str] | None = None) -> int:
         help="changelog path (default: CHANGELOG.md)",
     )
     parser.add_argument(
+        "--contributors",
+        type=Path,
+        help="optional JSON file produced by packaging/contributors.py",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="write the notes to this file instead of stdout",
@@ -241,7 +336,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         changelog = args.changelog.read_text(encoding="utf-8")
         section = extract_section(changelog, args.version)
-        notes = build_notes(section, args.tag)
+        contributors = (
+            load_contributors(args.contributors)
+            if args.contributors
+            else None
+        )
+        notes = build_notes(section, args.tag, contributors)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
