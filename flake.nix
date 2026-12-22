@@ -3,61 +3,117 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs =
-    { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (
-      system:
-      let
-        pkgs = import nixpkgs { inherit system; };
-        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-      in
-      {
-        # Development shell: enter with `nix develop`
-        devShells.default = pkgs.mkShell {
-          packages = with pkgs; [
-            rustc
-            cargo
-            clippy
-            rustfmt
-            rust-analyzer
-            mdbook
-          ];
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs.lib) genAttrs getExe optionalAttrs;
 
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
 
-          shellHook = ''
-            echo "keres dev shell — rustc $(rustc --version)"
-          '';
-        };
+      rev = self.shortRev or self.dirtyShortRev or "unknown";
 
-        # Build the workspace (library + CLI): `nix build`
-        packages.keres = pkgs.rustPlatform.buildRustPackage {
-          pname = "keres";
-          inherit version;
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          meta = with pkgs.lib; {
-            description = "Encrypted files, vaults, and CLI";
-            homepage = "https://github.com/Keres-rs/keres";
-            license = licenses.apache2;
-            mainProgram = "keres";
-            platforms = platforms.unix;
-          };
-        };
-        packages.default = self.packages.${system}.keres;
+      forEachSystem =
+        perSystem:
+        genAttrs systems (
+          system:
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+          in
+          perSystem { inherit pkgs system; }
+        );
 
-        checks.keres-tests = pkgs.rustPlatform.buildRustPackage {
-          pname = "keres-tests";
-          version = "dev";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          doCheck = true;
-          buildPhase = "";
-          installPhase = "mkdir -p $out";
-        };
+      overlay = final: prev: {
+        keres-cli = final.callPackage ./nix/keres-cli.nix { inherit rev; };
+        keres = final.keres-cli;
       }
-    );
+      // optionalAttrs final.stdenv.hostPlatform.isLinux {
+        keres-desktop = final.callPackage ./nix/keres-desktop.nix { inherit rev; };
+      };
+    in
+    {
+      overlays.default = overlay;
+
+      packages = forEachSystem (
+        { pkgs, ... }:
+        let
+          keres-cli = pkgs.callPackage ./nix/keres-cli.nix { inherit rev; };
+          packages = {
+            inherit keres-cli;
+            keres = keres-cli;
+            default = keres-cli;
+          }
+          // optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            keres-desktop = pkgs.callPackage ./nix/keres-desktop.nix { inherit rev; };
+          };
+        in
+        packages
+      );
+
+      # Development shell: enter with `nix develop`
+      devShells = forEachSystem (
+        { pkgs, ... }:
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              rustc
+              cargo
+              clippy
+              rustfmt
+              rust-analyzer
+              mdbook
+            ];
+
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+
+            shellHook = ''
+              echo "keres dev shell — rustc $(rustc --version)"
+            '';
+          };
+        }
+      );
+
+      apps = forEachSystem (
+        { pkgs, ... }:
+        let
+          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+          apps = {
+            default = {
+              type = "app";
+              program = getExe packages.keres-cli;
+            };
+            keres-cli = {
+              type = "app";
+              program = getExe packages.keres-cli;
+            };
+          }
+          // optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            keres-desktop = {
+              type = "app";
+              program = getExe packages.keres-desktop;
+            };
+          };
+        in
+        apps
+      );
+
+      checks = forEachSystem (
+        { pkgs, ... }:
+        {
+          keres-tests = pkgs.rustPlatform.buildRustPackage {
+            pname = "keres-tests";
+            version = "dev";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            doCheck = true;
+            buildPhase = "";
+            installPhase = "mkdir -p $out";
+          };
+        }
+      );
+    };
 }
