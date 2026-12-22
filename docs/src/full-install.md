@@ -56,13 +56,19 @@ $ mdbook serve docs
 ## Nix
 
 ```console
-$ nix develop        # rustc, cargo, clippy, rustfmt, rust-analyzer, mdbook
-$ nix build          # library + CLI
-$ nix run . -- help  # run the CLI from the flake
+$ nix develop                     # rustc, cargo, clippy, rustfmt, rust-analyzer, mdbook
+$ nix build .#keres-cli           # CLI (also the default package)
+$ nix build .#keres-desktop       # Linux desktop GUI
+$ nix run . -- help               # run the CLI from the flake
+$ nix run .#keres-desktop         # launch the desktop GUI
 ```
 
-The flake reads the workspace version from `Cargo.toml`, so release builds and
-the flake stay in sync.
+The flake can also be imported as an input (`github:Keres-rs/keres`), exposing
+`packages.<system>.keres-cli`, `packages.<system>.keres-desktop`, and
+`overlays.default`. A plain `default.nix` is provided for non-flake use.
+
+The flake reads package versions from `Cargo.toml` and the desktop
+`keres-desktop/Cargo.toml`, so release builds and the flake stay in sync.
 
 ## Fuzzing
 

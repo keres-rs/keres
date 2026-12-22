@@ -69,10 +69,19 @@ From the repository root:
 
 ```console
 $ nix run . -- --help
+$ nix build .#keres-cli
 $ nix develop
 ```
 
-`nix build` builds the workspace and installs the `keres` binary.
+Or run straight from GitHub:
+
+```console
+$ nix run github:Keres-rs/keres#keres-cli -- --help
+```
+
+The flake exposes `packages.<system>.keres-cli` (with `default` and `keres`
+aliases) and `overlays.default`, so it can also be added as a flake input.
+`nix build` builds the CLI and installs the `keres` binary.
 
 ## Where vaults are stored
 

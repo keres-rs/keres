@@ -70,6 +70,16 @@ nix develop
 cargo run
 ```
 
+The repository root flake also packages the GUI as `keres-desktop` (including
+the desktop entry and icons):
+
+```console
+nix run github:Keres-rs/keres#keres-desktop
+```
+
+Or add `github:Keres-rs/keres` as a flake input and install
+`packages.<system>.keres-desktop`.
+
 Offline check and tests:
 
 ```console

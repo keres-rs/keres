@@ -18,11 +18,15 @@ Or, once published:
 $ cargo install keres-cli
 ```
 
-With Nix:
+With Nix (from the repository root or straight from GitHub):
 
 ```console
 $ nix run . -- --help
+$ nix run github:Keres-rs/keres#keres-cli -- --help
 ```
+
+The flake also exposes `packages.<system>.keres-cli` and an overlay
+(`overlays.default`) for use as a flake input.
 
 ## Usage
 

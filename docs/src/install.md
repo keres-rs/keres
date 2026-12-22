@@ -6,11 +6,40 @@ Keres has two installable parts and a few optional extras:
 |---|---|---|
 | Library | `keres` | `cargo add keres` |
 | CLI | `keres-cli` (binary: `keres`) | `cargo install keres-cli` |
+| Desktop (Linux) | `keres-desktop` | `nix run github:Keres-rs/keres#keres-desktop` |
+| Nix flake | `keres-cli`, `keres-desktop` | `nix run github:Keres-rs/keres#keres-cli` |
 | Source build | workspace | `git clone` + `cargo build` |
 | Documentation | mdBook sources | `mdbook serve docs` |
 
 The library and CLI do not depend on each other at runtime. Install only what
 you need.
+
+## Nix
+
+The repository is a flake exposing both binaries:
+
+```console
+$ nix run github:Keres-rs/keres#keres-cli -- --help
+$ nix run github:Keres-rs/keres#keres-desktop
+```
+
+Or add it as a flake input and use the packages or overlay:
+
+```nix
+{
+  inputs.keres = {
+    url = "github:Keres-rs/keres";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  # inputs.keres.packages.${system}.keres-cli
+  # inputs.keres.packages.${system}.keres-desktop
+  # inputs.keres.overlays.default
+}
+```
+
+The flake currently targets `x86_64-linux` and `aarch64-linux`; the desktop
+package is Linux-only. A `default.nix` is also provided for non-flake use.
 
 The quickest CLI installs use a package manager, which verifies the release
 archive's SHA-256 for you:

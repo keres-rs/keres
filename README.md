@@ -95,7 +95,31 @@ $ cargo install keres-cli
 Prebuilt CLI archives for Linux x86_64, macOS ARM64 and x86_64, and Windows
 x86_64 are attached to [GitHub Releases](https://github.com/Keres-rs/keres/releases),
 along with a `SHA256SUMS` file. Other platforms should use
-`cargo install keres-cli`. Nix users can run `nix run . -- --help` from a checkout.
+`cargo install keres-cli`.
+
+### Nix
+
+The repository is a flake exposing both `keres-cli` and `keres-desktop`:
+
+```console
+$ nix run github:Keres-rs/keres#keres-cli -- --help
+$ nix run github:Keres-rs/keres#keres-desktop
+```
+
+Or add it as a flake input and consume the packages or overlay:
+
+```nix
+{
+  inputs.keres = {
+    url = "github:Keres-rs/keres";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  # packages.${system}.keres-cli
+  # packages.${system}.keres-desktop
+  # overlays.default
+}
+```
 
 ## Embedding quick start
 

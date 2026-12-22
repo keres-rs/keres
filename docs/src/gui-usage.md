@@ -35,6 +35,15 @@ $ chmod +x keres-desktop-*.AppImage
 $ ./keres-desktop-*.AppImage
 ```
 
+Nix users can run it directly from the flake:
+
+```console
+$ nix run github:Keres-rs/keres#keres-desktop
+```
+
+Or add `github:Keres-rs/keres` as a flake input and use
+`packages.<system>.keres-desktop` (or the `overlays.default` overlay).
+
 The AppImage bundles the GUI and its non-driver libraries; it uses the host's
 GPU drivers. It is not code-signed, so verify it against the release
 `SHA256SUMS` (see [Verifying a release](./release.md#verifying-a-release))
