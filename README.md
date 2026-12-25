@@ -277,6 +277,7 @@ The full threat model, guarantees, and limitations are in the
 | `src/` | The `keres` library |
 | `examples/` | Runnable embedding examples |
 | `keres-cli/` | The reference CLI (not the product) |
+| `keres-desktop/` | Rust + iced desktop client (separate Cargo workspace) |
 | `keres-memlock/` | Optional locked-memory crate behind `memlock` |
 | `docs/` | mdBook documentation source |
 | `tests/`, `benches/` | Integration tests and Criterion benchmarks |
