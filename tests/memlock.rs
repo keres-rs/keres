@@ -49,6 +49,9 @@ fn recipient_unlock_uses_locked_master_key() {
         .init_with_options("correct horse", fast_options())
         .unwrap();
     vault
+        .add_from_reader("secret.txt", &b"recipient secret"[..], Some(16))
+        .unwrap();
+    vault
         .add_recipient("correct horse", &recipient.public_key(), Some("laptop"))
         .unwrap();
     vault.lock();
@@ -57,5 +60,10 @@ fn recipient_unlock_uses_locked_master_key() {
     let mut reopened = Vault::new(dir);
     reopened.unlock_recipient(&recipient).unwrap();
     assert!(reopened.is_unlocked());
+    let mut restored = Vec::new();
+    reopened
+        .extract_to_writer("secret.txt", &mut restored)
+        .unwrap();
+    assert_eq!(restored, b"recipient secret");
     reopened.lock();
 }

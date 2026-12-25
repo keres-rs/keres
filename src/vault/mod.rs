@@ -146,8 +146,9 @@ impl VaultOptions {
 /// A handle to an on-disk encrypted vault.
 ///
 /// Operations follow an explicit lock/unlock protocol: [`Vault::unlock`]
-/// derives the master key into zeroizing memory, every content operation
-/// requires the unlocked state, and [`Vault::lock`] (plus `Drop`) scrubs it.
+/// derives the master key into memory that is scrubbed on drop (and locked
+/// when the `memlock` feature is enabled), every content operation requires
+/// the unlocked state, and [`Vault::lock`] (plus `Drop`) scrubs it.
 ///
 /// # Example
 ///

@@ -8,7 +8,10 @@ and creates the GitHub release.
 
 - The workspace version lives in `Cargo.toml` under
   `[workspace.package]`.
-- `keres`, `keres-cli`, and `keres-memlock` share that version.
+- `keres`, `keres-cli`, and `keres-memlock` share that version. Their path
+  dependencies also pin the matching version (`keres-memlock` in
+  `Cargo.toml`, `keres` in `keres-cli/Cargo.toml`), so keep those pins in
+  sync when bumping.
 - `keres` depends on the matching published `keres-memlock` version, and
   `keres-cli` depends on the matching published `keres` version, so the
   crates must be published in that order.
@@ -18,8 +21,10 @@ and creates the GitHub release.
 
 ## Release checklist
 
-1. **Update the version.** Bump `[workspace.package].version` and run
-   `cargo update --workspace` if needed.
+1. **Update the version.** Bump `[workspace.package].version` and the matching
+   dependency version pins in `Cargo.toml` (`keres-memlock`) and
+   `keres-cli/Cargo.toml` (`keres`), then run `cargo update --workspace` if
+   needed.
 2. **Update the changelog.** Add a `## [<version>] - YYYY-MM-DD` section to
    `CHANGELOG.md` describing user impact, format changes, and upgrade notes.
    The release job publishes this section as the GitHub release body, and
@@ -35,7 +40,7 @@ and creates the GitHub release.
    $ cargo doc --workspace --no-deps --locked
    $ cargo semver-checks --package keres
    $ cargo publish --dry-run --locked -p keres-memlock
-   $ cargo publish --dry-run --locked -p keres
+   $ cargo package --locked -p keres --list
    $ mdbook build docs
    $ python3 -m unittest discover -s packaging -p 'test_*.py'
    ```
@@ -43,6 +48,9 @@ and creates the GitHub release.
    The release workflow also runs `cargo-semver-checks`. It derives the
    release type from `[workspace.package].version`, so bump to the next minor
    version before the check if the release contains breaking API changes.
+   `cargo publish --dry-run -p keres` only resolves once the matching
+   `keres-memlock` version is on crates.io; CI runs that check conditionally
+   and otherwise lists the package with `cargo package --list`.
 
 4. **Commit the release.** The release workflow requires the tag to be on
    `main`.
@@ -168,7 +176,8 @@ mainly for people downloading an archive directly.
 
 - Configure **Trusted Publishing** on crates.io for `keres-memlock`, `keres`,
   and `keres-cli`, pointing at `Keres-rs/keres` and
-  `.github/workflows/release.yml`.
+  `.github/workflows/release.yml`. For a crate that has never been published,
+  complete crates.io's pending trusted-publisher setup first.
 - Create a `release` environment in GitHub with required reviewers.
 - Allow `id-token: write` and `attestations: write` in the repository's
   Actions policy.

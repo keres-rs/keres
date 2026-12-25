@@ -57,8 +57,7 @@ jobs:
       - name: Test
         run: |
           cargo test --workspace --locked
-          cargo test -p keres --features memlock --test memlock --locked
-          cargo test -p keres --features memlock --lib memlock_ --locked
+          cargo test -p keres --features memlock --locked
 
       # The release publishes `keres-memlock` first; make sure it is also
       # tested on its own before anything is uploaded.

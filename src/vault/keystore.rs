@@ -4,8 +4,10 @@
 //! The master key is generated once at `init` and never changes; changing a
 //! password only re-wraps that slot. Adding a keyslot wraps the same master
 //! key under an independent KEK, so several passphrases can open one vault and
-//! individual slots can be revoked. The unwrapped master key lives exclusively
-//! in zeroizing memory and is handed out by reference.
+//! individual slots can be revoked. The unwrapped master key is wiped on drop
+//! and, with the optional `memlock` feature, locked in memory for its
+//! lifetime. It is handed out by reference and cloned only into short-lived
+//! zeroizing copies.
 //!
 //! The on-disk config is a small JSON document (not a container): it must be
 //! readable before any key exists — the bootstrap of the whole hierarchy.

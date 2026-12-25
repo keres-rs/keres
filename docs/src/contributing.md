@@ -9,6 +9,7 @@ reviewed with a bias toward correctness and explicit failure over convenience.
 |---|---|
 | `src/` | The `keres` library: container format, crypto, vault |
 | `keres-cli/` | The `keres` binary; keep it a thin wrapper over the library |
+| `keres-memlock/` | Optional locked-memory crate behind the `memlock` feature |
 | `tests/`, `benches/` | Integration tests and Criterion benchmarks |
 | `fuzz/` | `cargo-fuzz` targets (separate, excluded workspace) |
 | `docs/` | This mdBook |
@@ -32,10 +33,11 @@ Run the same gates as CI:
 
 ```console
 $ cargo fmt --all -- --check
-$ cargo clippy --workspace --all-targets -- -D warnings
-$ cargo test --workspace --all-targets
-$ cargo test --workspace --doc
-$ cargo doc --workspace --no-deps
+$ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+$ cargo test --workspace --all-targets --locked
+$ cargo test --workspace --doc --locked
+$ cargo test -p keres --features memlock --locked
+$ cargo doc --workspace --no-deps --locked
 $ cargo deny check
 $ mdbook build docs
 ```

@@ -32,11 +32,16 @@ jobs:
       - run: cargo test --workspace --all-targets --locked
       # `--all-targets` deliberately skips doctests; run them explicitly.
       - run: cargo test --workspace --doc --locked
-      # Exercise the opt-in memory-locking integration and its unit tests on
-      # every supported platform (the MSRV job only runs the default build).
-      - if: matrix.rust == 'stable'
+      # Compile the opt-in feature on every supported platform (including
+      # MSRV) and exercise its unit and integration tests on stable. Run the
+      # full library suite with the feature on Linux; Windows and macOS run
+      # the memory-locking tests that cover their platform implementations.
+      - run: cargo check -p keres --features memlock --locked
+      - if: matrix.rust == 'stable' && matrix.os == 'ubuntu-latest'
+        run: cargo test -p keres --features memlock --locked
+      - if: matrix.rust == 'stable' && matrix.os != 'ubuntu-latest'
         run: cargo test -p keres --features memlock --test memlock --locked
-      - if: matrix.rust == 'stable'
+      - if: matrix.rust == 'stable' && matrix.os != 'ubuntu-latest'
         run: cargo test -p keres --features memlock --lib memlock_ --locked
 
   deny:

@@ -616,10 +616,12 @@ the remaining gaps.
 
 ## Memory hygiene
 
-- **Every key** lives in zeroizing memory and is overwritten on drop. With the
-  optional `memlock` feature, the vault's long-lived master key is stored in a
-  locked, core-dump-excluded page instead; per-operation copies and subkeys
-  remain in ordinary zeroizing memory. See [Memory locking](./memory-locking.md).
+- **By default every key** lives in zeroizing memory and is overwritten on
+  drop. With the optional `memlock` feature, the vault's long-lived master key
+  is stored in a locked, core-dump-excluded page instead; transient copies
+  made while generating or unwrapping it, per-operation copies, and subkeys
+  remain in ordinary zeroizing memory. See
+  [Memory locking](./memory-locking.md).
 - `Debug` for `Key` prints `Key([REDACTED])`; keys are passed by reference and
   never serialized or logged.
 - Chunk buffers are reused; scratch vectors holding secret material are

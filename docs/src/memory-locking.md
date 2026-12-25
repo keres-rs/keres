@@ -25,15 +25,15 @@ With `memlock` enabled, the vault's long-lived master key (`KeyStore.master_key`
 is moved into a `keres_memlock::LockedBytes<32>` as soon as it is generated or
 unwrapped:
 
-- The bytes are stored in a dedicated page-aligned mapping, never in the
-  normal heap.
+- After locking, the bytes are stored in a dedicated page-aligned mapping,
+  never in the normal heap.
 - The mapping is locked in physical memory with `mlock` on Unix or
   `VirtualLock` on Windows, so it is not written to swap or the pagefile.
 - On Linux and Android, `madvise(MADV_DONTDUMP)` excludes the page from core
   dumps. On FreeBSD and DragonFly BSD the equivalent `MADV_NOCORE` is used.
-- `Vault::lock` and dropping the vault wipe every byte of the mapping with
-  volatile zero stores, unlock it, and unmap it. The wipe happens before the
-  unlock and unmap.
+- `Vault::lock` and dropping the vault overwrite the stored bytes with volatile
+  zero stores, then unlock and unmap/unreserve the region. The wipe happens
+  before the unlock.
 
 If locking or core-dump exclusion fails, construction returns an error. Vault
 initialization, unlock, and recipient unlock propagate this as
@@ -49,6 +49,9 @@ The main `keres` crate keeps `#![forbid(unsafe_code)]`.
 
 This feature is deliberately narrow. It does **not** protect:
 
+- **Transient copies while locking.** Generating or unwrapping the master key
+  first produces it in ordinary zeroizing memory, then copies it into the
+  locked region and wipes the temporary. That short-lived copy is not locked.
 - **Per-operation key copies.** Vault operations borrow or clone the master
   key into ordinary zeroizing memory. `Key::clone` always produces an inline
   zeroizing copy, and derived subkeys, cipher key schedules, password/Argon2

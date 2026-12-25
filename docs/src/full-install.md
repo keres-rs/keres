@@ -1,7 +1,7 @@
 # Building from source
 
-The repository is a Cargo workspace with the library at the root and the CLI
-in `keres-cli/`.
+The repository is a Cargo workspace with the library at the root, the CLI in
+`keres-cli/`, and the optional memory-locking crate in `keres-memlock/`.
 
 ## Prerequisites
 

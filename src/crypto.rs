@@ -9,10 +9,12 @@
 //!
 //! # Design notes
 //!
-//! * All keys live in zeroizing memory and are overwritten when dropped. With
-//!   the optional `memlock` feature, a vault's long-lived master key can be
-//!   stored in locked, core-dump-excluded memory instead. Keys are passed by
-//!   reference; no public API hands out raw key bytes by value.
+//! * By default all keys live in zeroizing memory and are overwritten when
+//!   dropped. With the optional `memlock` feature, a vault's long-lived
+//!   master key is stored in locked, swap-resistant memory instead; transient
+//!   copies made while generating or unwrapping it remain ordinary zeroizing
+//!   memory. Keys are passed by reference; no public API hands out raw key
+//!   bytes by value.
 //! * Every AEAD operation takes associated data (AAD). Callers bind all
 //!   unauthenticated header fields through AAD — this is what makes
 //!   truncation, reordering and format-confusion attacks detectable.
@@ -41,7 +43,8 @@ pub const TAG_LEN: usize = 16;
 /// Raw salt length used by new (v3+) containers.
 pub const SALT_LEN: usize = 32;
 
-/// A 32-byte symmetric key stored in zeroizing memory.
+/// A 32-byte symmetric key stored in zeroizing memory by default, or in
+/// locked memory when it is a vault master key under the `memlock` feature.
 ///
 /// With the optional `memlock` feature enabled, a vault's long-lived master
 /// key is stored in locked, swap-resistant memory (see [`crate::Error::MemoryLock`]).

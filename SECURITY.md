@@ -21,7 +21,7 @@ details.
 ## Supported versions
 
 Keres is pre-1.0. Security fixes go to the latest published release, currently
-the 0.7.x line, and are noted in [CHANGELOG.md](CHANGELOG.md).
+the 0.9.x line, and are noted in [CHANGELOG.md](CHANGELOG.md).
 
 Only the current container format is supported. Pre-rename Krypton containers
 and pre-0.4 formats are rejected with `Error::IncompatibleFormat`; decrypt
@@ -30,9 +30,10 @@ in place with `keres migrate`.
 
 ## Scope
 
-The security surface of this repository is the library in `src/` and the CLI
-in `keres-cli/`. The GUI and Python bindings are separate projects with their
-own reporting processes.
+The security surface of this repository is the library in `src/`, the
+optional memory-locking crate in `keres-memlock/`, and the CLI in `keres-cli/`.
+The GUI and Python bindings are separate projects with their own reporting
+processes.
 
 ## What Keres protects against
 

@@ -4,7 +4,8 @@ Keres handles other people's data. Changes are reviewed with a bias toward
 correctness and explicit failure over convenience.
 
 The repository is one Cargo workspace: the `keres` library at the root, the
-`keres-cli` binary in `keres-cli/`, and the mdBook sources in `docs/`.
+`keres-cli` binary in `keres-cli/`, the optional `keres-memlock` locking crate
+in `keres-memlock/`, and the mdBook sources in `docs/`.
 
 ## Getting started
 
@@ -24,10 +25,11 @@ Run the same gates as CI:
 
 ```console
 $ cargo fmt --all -- --check
-$ cargo clippy --workspace --all-targets -- -D warnings
-$ cargo test --workspace --all-targets
-$ cargo test --workspace --doc
-$ cargo doc --workspace --no-deps
+$ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+$ cargo test --workspace --all-targets --locked
+$ cargo test --workspace --doc --locked
+$ cargo test -p keres --features memlock --locked
+$ cargo doc --workspace --no-deps --locked
 $ cargo deny check
 $ mdbook build docs
 ```
