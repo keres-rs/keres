@@ -33,7 +33,8 @@ tamper-evident at rest: a local-first notes app, a desktop client, an
 attachment store, or a service that keeps user documents on disk.
 
 - **Embedded, not a service.** No mount, daemon, database, async runtime, or
-  `unsafe` code. The crate is a library first.
+  `unsafe` in the core crate. The optional `memlock` feature keeps its small
+  system-call boundary in `keres-memlock`. Keres is a library first.
 - **Streaming.** `Read`/`Write` adapters and vault readers/writers keep memory
   bounded regardless of file size.
 - **Encrypted metadata.** Entry names and directory layout never appear in
@@ -261,6 +262,9 @@ What is not protected by default:
 - Entry counts, modification times, and the fact that a Keres container
   exists.
 - Rollback of an entire vault directory to an older valid copy.
+- Memory locking unless the off-by-default `memlock` Cargo feature is enabled;
+  even then only the long-lived vault master key is covered. By default,
+  unlocked keys can reach swap or a core dump if the OS allows it.
 - Deniability: the format identifies itself.
 
 The full threat model, guarantees, and limitations are in the

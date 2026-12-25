@@ -47,7 +47,9 @@ X25519 recipients, and crash-recovery journals on top of that container.
    can lose the operation in flight, never the previous consistent state.
 4. **Keep the trusted surface small.** One container format, one chunk
    engine, one error type, no async runtime, no network code, and no
-   `unsafe` (`#![forbid(unsafe_code)]`).
+   `unsafe` in the core library (`#![forbid(unsafe_code)]`). The optional
+   memory-locking feature keeps its small system-call boundary in
+   `keres-memlock`.
 5. **Separate passwords from data keys.** In a vault, the password derives a
    key-encryption key that wraps a random master key. Changing a password
    re-wraps that key; it does not rewrite stored ciphertext.

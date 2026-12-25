@@ -72,6 +72,11 @@ configuration value. Common patterns:
 Keres never writes the password or master key to disk. The master key lives
 in zeroizing memory and is scrubbed on `lock` or drop.
 
+Long-running applications can additionally enable the off-by-default
+`memlock` feature so the long-lived vault master key is locked out of swap
+and excluded from core dumps where supported. It does not lock per-operation
+copies or derived subkeys; see [Memory locking](./memory-locking.md).
+
 ## Blocking calls and async runtimes
 
 The library is synchronous and performs CPU-bound Argon2id work plus blocking

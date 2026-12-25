@@ -62,6 +62,11 @@ Under that model:
 - Rollback of an entire vault directory to an older valid copy. Content hashes
   and index generations detect a substituted blob for the same entry, but
   there is no hardware-backed anti-rollback counter.
+- Unlocked keys reaching swap or a core dump by default. The optional,
+  off-by-default `memlock` Cargo feature pins only the long-lived vault master
+  key in locked memory and excludes it from core dumps where supported;
+  per-operation copies, hibernation, and platforms without per-page exclusion
+  are not covered. See [Memory locking](docs/src/memory-locking.md).
 - Retroactive crypto-erasure. `Vault::erase` rotates the master key so old key
   material stops working against the vault, but a copy of a deleted blob
   captured earlier with the old key remains decryptable.

@@ -32,6 +32,12 @@ jobs:
       - run: cargo test --workspace --all-targets --locked
       # `--all-targets` deliberately skips doctests; run them explicitly.
       - run: cargo test --workspace --doc --locked
+      # Exercise the opt-in memory-locking integration and its unit tests on
+      # every supported platform (the MSRV job only runs the default build).
+      - if: matrix.rust == 'stable'
+        run: cargo test -p keres --features memlock --test memlock --locked
+      - if: matrix.rust == 'stable'
+        run: cargo test -p keres --features memlock --lib memlock_ --locked
 
   deny:
     runs-on: ubuntu-latest
@@ -142,7 +148,19 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo publish --dry-run --locked -p keres
+      - run: cargo publish --dry-run --locked -p keres-memlock
+      # `keres` depends on the published `keres-memlock` crate, so it cannot
+      # be packaged until that crate is on crates.io.
+      - name: Check library package
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "keres") | .version')
+          if curl -fsS "https://crates.io/api/v1/crates/keres-memlock/$version" >/dev/null; then
+            cargo publish --dry-run --locked -p keres
+          else
+            echo "keres-memlock $version is not on crates.io yet; listing library package contents"
+            cargo package --locked -p keres --list
+          fi
       # `keres-cli` depends on the published `keres` crate, so it cannot be
       # packaged until the first `keres` release is on crates.io.
       - name: Check CLI package

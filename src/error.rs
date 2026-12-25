@@ -102,6 +102,11 @@ pub enum Error {
     #[error("{0}")]
     Operation(String),
 
+    /// The vault master key could not be placed in locked memory. Only
+    /// produced when the `memlock` feature is enabled.
+    #[error("could not lock master key in memory: {0}")]
+    MemoryLock(String),
+
     /// A streaming operation was cancelled through
     /// [`crate::streaming::StreamOptions`].
     #[error("operation cancelled")]

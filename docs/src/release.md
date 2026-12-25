@@ -8,9 +8,10 @@ and creates the GitHub release.
 
 - The workspace version lives in `Cargo.toml` under
   `[workspace.package]`.
-- `keres` and `keres-cli` share that version.
-- The CLI depends on the matching published `keres` version, so the library
-  must be published first.
+- `keres`, `keres-cli`, and `keres-memlock` share that version.
+- `keres` depends on the matching published `keres-memlock` version, and
+  `keres-cli` depends on the matching published `keres` version, so the
+  crates must be published in that order.
 - The container format version is independent of the crate version. Format
   compatibility is documented in
   [Compatibility and versioning](./architecture.md#compatibility-and-versioning).
@@ -28,10 +29,12 @@ and creates the GitHub release.
    ```console
    $ cargo test --workspace --all-targets --locked
    $ cargo test --workspace --doc --locked
-   $ cargo clippy --workspace --all-targets --locked -- -D warnings
+   $ cargo test -p keres --features memlock --locked
+   $ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
    $ cargo fmt --all -- --check
    $ cargo doc --workspace --no-deps --locked
    $ cargo semver-checks --package keres
+   $ cargo publish --dry-run --locked -p keres-memlock
    $ cargo publish --dry-run --locked -p keres
    $ mdbook build docs
    $ python3 -m unittest discover -s packaging -p 'test_*.py'
@@ -57,9 +60,10 @@ and creates the GitHub release.
 
 1. Verifies the tag is an ancestor of `main` and matches the workspace
    version.
-2. Runs `cargo test --workspace --locked`.
-3. Publishes `keres`, waits for the crate to appear on crates.io, then
-   publishes `keres-cli`.
+2. Runs `cargo test --workspace --locked` plus the feature-gated memory-lock
+   tests.
+3. Publishes `keres-memlock`, waits for it to appear on crates.io, publishes
+   `keres`, waits again, then publishes `keres-cli`.
 4. Builds the CLI for Linux (`x86_64-unknown-linux-gnu`), macOS
    (`aarch64-apple-darwin` and `x86_64-apple-darwin`), and Windows
    (`x86_64-pc-windows-msvc`).
@@ -162,8 +166,8 @@ mainly for people downloading an archive directly.
 
 ## One-time repository setup
 
-- Configure **Trusted Publishing** on crates.io for both `keres` and
-  `keres-cli`, pointing at `Keres-rs/keres` and
+- Configure **Trusted Publishing** on crates.io for `keres-memlock`, `keres`,
+  and `keres-cli`, pointing at `Keres-rs/keres` and
   `.github/workflows/release.yml`.
 - Create a `release` environment in GitHub with required reviewers.
 - Allow `id-token: write` and `attestations: write` in the repository's

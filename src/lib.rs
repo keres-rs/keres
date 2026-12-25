@@ -23,7 +23,9 @@
 //!   committed atomically. The vault index is an authenticated snapshot plus
 //!   an append-only log, with journaled compaction and rotation.
 //! * **Hardened memory** — keys live in [`zeroize::Zeroizing`] buffers and
-//!   are scrubbed on drop.
+//!   are scrubbed on drop. An optional, off-by-default `memlock` Cargo feature
+//!   locks the long-lived vault master key and excludes it from core dumps
+//!   where supported.
 //!
 //! ## Quick start
 //!

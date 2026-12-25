@@ -23,6 +23,12 @@ $ cargo test --workspace --all-targets
 $ cargo test --workspace --doc
 ```
 
+Memory locking is an optional feature and is tested separately:
+
+```console
+$ cargo test -p keres --features memlock
+```
+
 The CLI binary is written to `target/debug/keres`; a release build goes to
 `target/release/keres`:
 

@@ -706,7 +706,7 @@ impl KeyStore {
 
     /// Creates a fresh master key wrapped under `password`.
     pub(crate) fn init(&mut self, password: &str, kdf: KdfParams) -> Result<VaultConfig> {
-        let master = Key::generate();
+        let master = lock_master(Key::generate())?;
         let config = VaultConfig::new(&master, password, kdf)?;
         self.master_key = Some(master);
         Ok(config)
@@ -717,7 +717,7 @@ impl KeyStore {
         if self.is_unlocked() {
             return Err(Error::VaultUnlocked);
         }
-        let master = config.unwrap_master_key(password)?;
+        let master = lock_master(config.unwrap_master_key(password)?)?;
         self.master_key = Some(master);
         Ok(())
     }
@@ -731,14 +731,63 @@ impl KeyStore {
         if self.is_unlocked() {
             return Err(Error::VaultUnlocked);
         }
+        let master = lock_master(master)?;
         self.master_key = Some(master);
         Ok(())
+    }
+}
+
+/// Moves the master key into locked memory when the `memlock` feature is
+/// enabled. Locking failure is fatal to the operation rather than silently
+/// leaving the key in ordinary memory.
+fn lock_master(master: Key) -> Result<Key> {
+    #[cfg(feature = "memlock")]
+    {
+        master
+            .lock_in_memory()
+            .map_err(|err| Error::MemoryLock(err.to_string()))
+    }
+    #[cfg(not(feature = "memlock"))]
+    {
+        Ok(master)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "memlock")]
+    #[test]
+    fn memlock_master_key_is_locked_and_survives_vault_operations() {
+        let mut store = KeyStore::new();
+        let password = "correct horse";
+        let kdf = KdfParams {
+            m_cost_kib: 8 * 1024,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let config = store.init(password, kdf).unwrap();
+        let locked = store.master_key().unwrap();
+        assert!(locked.is_locked_in_memory());
+        let exposed = *locked.expose();
+
+        let unwrapped = config.unwrap_master_key(password).unwrap();
+        assert_eq!(unwrapped.expose(), &exposed);
+
+        store.lock();
+        assert!(!store.is_unlocked());
+
+        store.unlock(password, &config).unwrap();
+        assert!(store.master_key().unwrap().is_locked_in_memory());
+        assert_eq!(store.master_key().unwrap().expose(), &exposed);
+        store.lock();
+
+        let mut adopted = KeyStore::new();
+        adopted.adopt(Key::from_bytes(exposed)).unwrap();
+        assert!(adopted.master_key().unwrap().is_locked_in_memory());
+        assert_eq!(adopted.master_key().unwrap().expose(), &exposed);
+    }
 
     /// Builds a legacy (0.5.x) config exactly as the old writer did.
     fn legacy_config(master: &Key, password: &str) -> String {

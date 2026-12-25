@@ -16,8 +16,20 @@ or edit `Cargo.toml`:
 keres = "0.9"
 ```
 
-The crate currently exposes no optional Cargo features. It requires `std`:
-Keres performs filesystem I/O and uses the operating system random source.
+The crate has no default features. Its user-facing optional feature is
+`memlock`, disabled by default:
+
+```toml
+[dependencies]
+keres = { version = "0.9", features = ["memlock"] }
+```
+
+`memlock` pins the long-lived vault master key in locked memory and excludes
+it from core dumps where supported. See
+[Memory locking](./memory-locking.md) for the platform matrix, failure
+behavior, and limitations. The `fault-injection` feature is test-only
+internal instrumentation. Keres requires `std`: it performs filesystem I/O and
+uses the operating system random source.
 
 ## Requirements
 
