@@ -147,6 +147,7 @@ And use the package or overlay directly:
 ```nix
 environment.systemPackages = [ inputs.keres.packages.${pkgs.stdenv.hostPlatform.system}.keres-cli ];
 environment.systemPackages = [ inputs.keres.packages.${pkgs.stdenv.hostPlatform.system}.keres-desktop ];
+# X11-only package: inputs.keres.packages.${pkgs.stdenv.hostPlatform.system}.keres-desktop-x11
 # or: nixpkgs.overlays = [ inputs.keres.overlays.default ];
 ```
 

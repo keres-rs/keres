@@ -19,35 +19,29 @@
         };
         rustToolchain = pkgs.rust-bin.stable.latest.default;
 
-        # Iced (winit) build/runtime libraries.
-        # wgpu (GPU) is the primary renderer, with tiny-skia as the fallback;
-        # gtk3/dbus are used by rfd file dialogs (portal fallback).
-        libraries = with pkgs; [
-          openssl
+        # Iced (winit) build/runtime libraries. wgpu uses Vulkan/GL through
+        # libloading, and rfd's portal backend loads libdbus at runtime with
+        # zenity as its fallback. Wayland and X11 libraries are kept separate
+        # so each dev shell only carries the selected display backend.
+        commonLibraries = with pkgs; [
           fontconfig
           freetype
           libGL
-          wayland
+          libglvnd
           libxkbcommon
           xkeyboard-config
+          vulkan-loader
+          dbus
+        ];
+        waylandLibraries = with pkgs; [ wayland ];
+        x11Libraries = with pkgs; [
           libx11
           libxcursor
           libxrandr
           libxi
-          vulkan-loader
-          xwayland
-          dbus
-          gtk3
-          glib
-          pango
-          cairo
-          gdk-pixbuf
-          atk
         ];
 
-      in
-      {
-        devShells.default = pkgs.mkShell {
+        mkDevShell = { libraries, runHint }: pkgs.mkShell {
           buildInputs = [
             rustToolchain
             pkgs.pkg-config
@@ -57,7 +51,7 @@
 
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libraries;
 
-          # winit/libxkbcommon needs the XKB data files, not just the library.
+          # libxkbcommon needs the XKB data files, not just the library.
           XKB_CONFIG_ROOT = "${pkgs.xkeyboard-config}/share/X11/xkb";
 
           # Prefer the Vulkan backend; the GLES/EGL path panics on some setups
@@ -69,8 +63,20 @@
 
           shellHook = ''
             echo "Keres Desktop GUI dev shell"
-            echo "Run 'cargo run' to build and launch"
+            echo "${runHint}"
           '';
+        };
+
+      in
+      {
+        devShells.default = mkDevShell {
+          libraries = commonLibraries ++ waylandLibraries;
+          runHint = "Run 'cargo run' to build and launch (Wayland)";
+        };
+
+        devShells.x11 = mkDevShell {
+          libraries = commonLibraries ++ x11Libraries;
+          runHint = "Run 'cargo run --no-default-features --features x11' to build and launch (X11)";
         };
       }
     );

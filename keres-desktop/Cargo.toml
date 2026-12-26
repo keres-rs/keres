@@ -13,11 +13,20 @@ categories = ["cryptography"]
 # library workspace so `cargo test --workspace` stays fast and portable.
 [workspace]
 
+[features]
+# Linux Wayland is the default display-server backend. Use
+# `--no-default-features --features x11` for an X11-only build, or keep the
+# default and add `--features x11` for a combined Wayland + X11 binary.
+default = ["wayland"]
+wayland = ["iced/wayland", "rfd/wayland"]
+x11 = ["iced/x11"]
+
 [dependencies]
 keres = { path = ".." }
-arboard = { version = "3", features = ["wayland-data-control"] }
-rfd = "0.15"
-iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "thread-pool", "x11", "wayland"] }
+# Use rfd's xdg-portal backend, but only enable its Wayland parent-window
+# support through the `wayland` feature above.
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "thread-pool"] }
 tempfile = "3"
 
 [profile.dev]

@@ -67,7 +67,6 @@ pub(crate) struct App {
     pub(crate) state: state::AppState,
     pub(crate) page: Page,
     pub(crate) notice: Vec<(bool, String)>,
-    pub(crate) clipboard: Option<arboard::Clipboard>,
     /// UI text scale in percent. 100 is the design size.
     pub(crate) zoom: u16,
     /// Id of the main scroll container, used to reset scroll on navigation.
@@ -117,7 +116,6 @@ impl Default for App {
             state,
             page: Page::Vaults,
             notice: Vec::new(),
-            clipboard: None,
             zoom: crate::util::load_zoom(),
             scroll_id: iced::widget::Id::unique(),
             vt_name: String::new(),
@@ -221,25 +219,9 @@ pub(crate) enum Message {
 }
 
 impl App {
-    fn copy(&mut self, s: String) {
-        if self.clipboard.is_none() {
-            match arboard::Clipboard::new() {
-                Ok(cb) => self.clipboard = Some(cb),
-                Err(e) => {
-                    self.notice.push((false, format!("clipboard: {e}")));
-                    return;
-                }
-            }
-        }
-        let result = self
-            .clipboard
-            .as_mut()
-            .expect("clipboard initialised above")
-            .set_text(s);
-        match result {
-            Ok(()) => self.notice.push((true, "copied to clipboard".to_string())),
-            Err(e) => self.notice.push((false, format!("clipboard: {e}"))),
-        }
+    fn copy(&mut self, s: String) -> Task<Message> {
+        self.notice.push((true, "copied to clipboard".to_string()));
+        iced::clipboard::write(s)
     }
 
     fn vaults_refresh(&mut self) {
@@ -499,7 +481,7 @@ impl App {
             }
             Message::VtCopyRecovery => {
                 if !self.vt_recovery_code.is_empty() {
-                    self.copy(self.vt_recovery_code.clone());
+                    return self.copy(self.vt_recovery_code.clone());
                 }
             }
             Message::VtRecoveryInput(s) => self.vt_recovery_input = s,
@@ -718,18 +700,9 @@ impl App {
             Message::PwCopy(entry) => {
                 match passwords::entry_password(&self.state.passwords, &entry) {
                     Ok(secret) => {
-                        self.copy(secret);
-                        match self.notice.last() {
-                            Some((true, _)) => {
-                                self.pw_status = PageStatus::ok(format!(
-                                    "Copied password for '{entry}' to clipboard"
-                                ));
-                            }
-                            Some((false, msg)) => {
-                                self.pw_status = PageStatus::err(format!("failed: {msg}"));
-                            }
-                            None => {}
-                        }
+                        self.pw_status =
+                            PageStatus::ok(format!("Copied password for '{entry}' to clipboard"));
+                        return self.copy(secret);
                     }
                     Err(e) => {
                         self.pw_status = PageStatus::err(format!("failed: {e}"));

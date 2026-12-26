@@ -29,6 +29,10 @@ let
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     keres-desktop = pkgs.callPackage ./nix/keres-desktop.nix { };
+    keres-desktop-x11 = pkgs.callPackage ./nix/keres-desktop.nix {
+      waylandSupport = false;
+      x11Support = true;
+    };
   };
 in
 packages

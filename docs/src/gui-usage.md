@@ -41,8 +41,11 @@ Nix users can run it directly from the flake:
 $ nix run github:Keres-rs/keres#keres-desktop
 ```
 
-Or add `github:Keres-rs/keres` as a flake input and use
-`packages.<system>.keres-desktop` (or the `overlays.default` overlay).
+`keres-desktop` builds the Wayland backend only; use
+`github:Keres-rs/keres#keres-desktop-x11` for an X11-only build. Or add
+`github:Keres-rs/keres` as a flake input and use
+`packages.<system>.keres-desktop` or
+`packages.<system>.keres-desktop-x11` (or the `overlays.default` overlay).
 
 The AppImage bundles the GUI and its non-driver libraries; it uses the host's
 GPU drivers. It is not code-signed, so verify it against the release
@@ -51,18 +54,30 @@ before running it. macOS and Windows builds are currently tarball/zip only.
 
 ## Build and run
 
+On Linux the default build targets Wayland:
+
 ```console
 cd keres-desktop
 cargo run
 ```
 
+For an X11-only build, or a binary that supports both display servers:
+
+```console
+cargo run --no-default-features --features x11
+cargo run --features x11
+```
+
 A graphical session is required. On Linux, use the included Nix flake for the
-toolchain and system libraries:
+toolchain and system libraries for each backend:
 
 ```console
 cd keres-desktop
 nix develop
 cargo run
+# or, for X11:
+nix develop .#x11
+cargo run --no-default-features --features x11
 ```
 
 See `keres-desktop/README.md` for the data layout, `KERES_HOME`, legacy
