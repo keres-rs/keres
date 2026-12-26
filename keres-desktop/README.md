@@ -55,38 +55,57 @@ need Inkscape.
 
 ## Build and run
 
+The default Linux build targets Wayland, so `cargo run` uses no X11
+dependencies:
+
 ```console
 cd keres-desktop
 cargo run
 ```
 
-The app needs a graphical session. On Linux it uses X11 or Wayland and the
-usual iced/winit system libraries. The included Nix flake provides a working
-toolchain and libraries:
+Use `--no-default-features --features x11` for an X11-only build, or keep the
+Wayland default and add `--features x11` for a binary that supports both:
+
+```console
+cargo run --no-default-features --features x11
+cargo run --features x11
+```
+
+The app needs a graphical session and the usual iced/winit system libraries
+for the selected backend (`libwayland-dev`, `libxkbcommon-dev`, and Vulkan/GL
+for Wayland; `libx11-dev` plus the X11 cursor/input/randr libraries for X11).
+The included Nix flake provides a Wayland dev shell and an X11 one:
 
 ```console
 cd keres-desktop
 nix develop
 cargo run
+# or, for X11:
+nix develop .#x11
+cargo run --no-default-features --features x11
 ```
 
-The repository root flake also packages the GUI as `keres-desktop` (including
-the desktop entry and icons):
+The repository root flake also packages the GUI as `keres-desktop` (Wayland)
+and `keres-desktop-x11` (X11-only), including the desktop entry and icons:
 
 ```console
 nix run github:Keres-rs/keres#keres-desktop
+nix run github:Keres-rs/keres#keres-desktop-x11
 ```
 
 Or add `github:Keres-rs/keres` as a flake input and install
-`packages.<system>.keres-desktop`.
+`packages.<system>.keres-desktop` or `packages.<system>.keres-desktop-x11`.
 
-Offline check and tests:
+Offline check and tests for the default Wayland feature set, plus the X11 and
+combined feature sets:
 
 ```console
 cd keres-desktop
 cargo check --offline
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
+cargo check --offline --no-default-features --features x11 --all-targets
+cargo check --offline --features x11 --all-targets
 ```
 
 ## Interface
