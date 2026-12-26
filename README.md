@@ -1,18 +1,40 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Keres-rs/keres/main/assets/keres.svg" alt="Keres logo" width="140">
+  <img src="./assets/keres-light.svg#gh-dark-mode-only" alt="Keres logo" width="240">
+  <img src="./assets/keres-dark.svg#gh-light-mode-only" alt="Keres logo" width="240">
 </p>
 
-# Keres
+<h1 align="center">Keres</h1>
 
-[![CI](https://github.com/Keres-rs/keres/actions/workflows/ci.yml/badge.svg)](https://github.com/Keres-rs/keres/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/keres.svg)](https://crates.io/crates/keres)
-[![docs.rs](https://docs.rs/keres/badge.svg)](https://docs.rs/keres)
-[![MSRV](https://img.shields.io/badge/MSRV-1.85-blue.svg)](https://github.com/Keres-rs/keres/blob/main/Cargo.toml)
+<p align="center">
+  Keres is an embedded encrypted storage engine for Rust applications. It gives
+  you authenticated file storage with encrypted names and directory structure,
+  crash-safe updates, key rotation, and recovery, without designing a container
+  format or key hierarchy yourself.
+</p>
 
-Keres is an embedded encrypted storage engine for Rust applications. It gives
-you authenticated file storage with encrypted names and directory structure,
-crash-safe updates, key rotation, and recovery, without designing a container
-format or key hierarchy yourself.
+<p align="center">
+  <a href="https://github.com/Keres-rs/keres/actions/workflows/ci.yml"><img src="https://github.com/keres-rs/keres/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/keres-rs/keres/actions/workflows/release.yml"><img src="https://github.com/keres-rs/keres/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://docs.rs/keres"><img src="https://docs.rs/keres/badge.svg" alt="Docs.rs"></a>
+  <a href="https://github.com/keres-rs/keres/tags"><img src="https://img.shields.io/github/v/tag/keres-rs/keres?include_prereleases&sort=semver" alt="GitHub Tag"></a>
+  <a href="https://crates.io/crates/keres"><img src="https://img.shields.io/crates/v/keres.svg" alt="Keres Crate"></a>
+  <a href="https://github.com/yashsio/aether/releases"><img src="https://img.shields.io/github/downloads/yashsio/aether/total" alt="Downloads"></a>
+  <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
+  <a href="https://github.com/Keres-rs/keres/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.85-blue.svg" alt="MSRV"></a>
+
+</p>
+
+<p align="center">
+  <a href="https://keres-rs.github.io">Website</a> |
+  <a href="https://keres-rs.github.io/keres/install.html">Getting started</a> |
+  <a href="./SECURITY.md">Security</a> |
+  <a href="https://keres-rs.github.io/keres">Documentation</a> |
+  <a href="./CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
+
+## Usage
 
 ```rust
 use keres::{Result, Vault};
@@ -31,6 +53,8 @@ fn load_attachment(vault: &Vault, name: &str) -> Result<Vec<u8>> {
 Use it when your application owns files that must be confidential and
 tamper-evident at rest: a local-first notes app, a desktop client, an
 attachment store, or a service that keeps user documents on disk.
+
+## Features
 
 - **Embedded, not a service.** No mount, daemon, database, async runtime, or
   `unsafe` in the core crate. The optional `memlock` feature keeps its small
@@ -107,7 +131,7 @@ $ nix run github:Keres-rs/keres#keres-cli -- --help
 $ nix run github:Keres-rs/keres#keres-desktop
 ```
 
-Or add it as a flake input and consume the packages or overlay:
+Or add it as a flake input:
 
 ```nix
 {
@@ -115,11 +139,15 @@ Or add it as a flake input and consume the packages or overlay:
     url = "github:Keres-rs/keres";
     inputs.nixpkgs.follows = "nixpkgs";
   };
-
-  # packages.${system}.keres-cli
-  # packages.${system}.keres-desktop
-  # overlays.default
 }
+```
+
+And use the package or overlay directly:
+
+```nix
+environment.systemPackages = [ inputs.keres.packages.${pkgs.stdenv.hostPlatform.system}.keres-cli ];
+environment.systemPackages = [ inputs.keres.packages.${pkgs.stdenv.hostPlatform.system}.keres-desktop ];
+# or: nixpkgs.overlays = [ inputs.keres.overlays.default ];
 ```
 
 ## Embedding quick start
@@ -276,7 +304,7 @@ The full threat model, guarantees, and limitations are in the
 |---|---|
 | `src/` | The `keres` library |
 | `examples/` | Runnable embedding examples |
-| `keres-cli/` | The reference CLI (not the product) |
+| `keres-cli/` | The reference CLI |
 | `keres-desktop/` | Rust + iced desktop client (separate Cargo workspace) |
 | `keres-memlock/` | Optional locked-memory crate behind `memlock` |
 | `docs/` | mdBook documentation source |
