@@ -127,7 +127,26 @@ jobs:
       - run: mdbook build docs
 
   desktop:
+    name: Desktop (${{ matrix.backend }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Wayland is the default feature set and must build without X11
+          # development libraries installed.
+          - backend: Wayland
+            cargo_flags: ""
+            apt_packages: >-
+              libxkbcommon-dev libwayland-dev libfontconfig1-dev
+              libgl1-mesa-dev
+          # X11-only build must not need Wayland development libraries.
+          - backend: X11
+            cargo_flags: "--no-default-features --features x11"
+            apt_packages: >-
+              libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev
+              libxrandr-dev libxinerama-dev libfontconfig1-dev
+              libgl1-mesa-dev
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -139,13 +158,10 @@ jobs:
       - name: Install iced/winit system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxi-dev libxrandr-dev libxinerama-dev libfontconfig1-dev \
-            libgl1-mesa-dev
+          sudo apt-get install -y ${{ matrix.apt_packages }}
       - run: cargo fmt --manifest-path keres-desktop/Cargo.toml -- --check
-      - run: cargo clippy --manifest-path keres-desktop/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo test --manifest-path keres-desktop/Cargo.toml --locked
+      - run: cargo clippy --manifest-path keres-desktop/Cargo.toml --all-targets --locked ${{ matrix.cargo_flags }} -- -D warnings
+      - run: cargo test --manifest-path keres-desktop/Cargo.toml --locked ${{ matrix.cargo_flags }}
 
   publish-check:
     runs-on: ubuntu-latest

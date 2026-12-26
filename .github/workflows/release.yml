@@ -275,10 +275,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            # Release Linux binaries support both Wayland and X11; default
+            # builds remain Wayland-only.
+            features: "--features x11"
           - os: macos-latest
             target: aarch64-apple-darwin
+            features: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            features: ""
     steps:
       - uses: actions/checkout@v7
         with:
@@ -297,7 +302,7 @@ jobs:
             libxi-dev libxrandr-dev libxinerama-dev libfontconfig1-dev
 
       - name: Build desktop
-        run: cargo build --release --locked --manifest-path keres-desktop/Cargo.toml --target ${{ matrix.target }}
+        run: cargo build --release --locked --manifest-path keres-desktop/Cargo.toml --target ${{ matrix.target }} ${{ matrix.features }}
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
