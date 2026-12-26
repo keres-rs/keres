@@ -33,6 +33,11 @@
       }
       // optionalAttrs final.stdenv.hostPlatform.isLinux {
         keres-desktop = final.callPackage ./nix/keres-desktop.nix { inherit rev; };
+        keres-desktop-x11 = final.callPackage ./nix/keres-desktop.nix {
+          inherit rev;
+          waylandSupport = false;
+          x11Support = true;
+        };
       };
     in
     {
@@ -49,6 +54,11 @@
           }
           // optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             keres-desktop = pkgs.callPackage ./nix/keres-desktop.nix { inherit rev; };
+            keres-desktop-x11 = pkgs.callPackage ./nix/keres-desktop.nix {
+              inherit rev;
+              waylandSupport = false;
+              x11Support = true;
+            };
           };
         in
         packages
@@ -95,6 +105,10 @@
             keres-desktop = {
               type = "app";
               program = getExe packages.keres-desktop;
+            };
+            keres-desktop-x11 = {
+              type = "app";
+              program = getExe packages.keres-desktop-x11;
             };
           };
         in
