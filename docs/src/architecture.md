@@ -616,16 +616,22 @@ the remaining gaps.
 
 ## Memory hygiene
 
-- Every key is `Key(Zeroizing<[u8; 32]>)`; plaintext buffers that contain
-  secrets (master key, manifest JSON, trailer records) use
-  `Zeroizing<Vec<u8>>`. They are overwritten on drop.
+- **By default every key** lives in zeroizing memory and is overwritten on
+  drop. With the optional `memlock` feature, the vault's long-lived master key
+  is stored in a locked, core-dump-excluded page instead; transient copies
+  made while generating or unwrapping it, per-operation copies, and subkeys
+  remain in ordinary zeroizing memory. See
+  [Memory locking](./memory-locking.md).
 - `Debug` for `Key` prints `Key([REDACTED])`; keys are passed by reference and
   never serialized or logged.
 - Chunk buffers are reused; scratch vectors holding secret material are
   zeroizing types.
-- Not implemented by design, because `forbid(unsafe_code)` blocks the calls:
-  `mlock` and core-dump suppression. These are roadmapped behind a small
-  audited unsafe boundary.
+- Default memory locking is off. The optional `memlock` feature moves the
+  long-lived vault master key into a locked, core-dump-excluded mapping on
+  supported platforms, behind the small `keres-memlock` unsafe boundary
+  (`keres` itself keeps `forbid(unsafe_code)`). Other keys, per-operation
+  copies, and unsupported platforms remain uncovered. See
+  [Memory locking](./memory-locking.md).
 
 ## Size padding
 

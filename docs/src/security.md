@@ -24,8 +24,9 @@ In priority order:
    interrupted operations never leave a half-written config or a dangling
    index.
 4. **A small, auditable surface.** One container format, one chunk engine,
-   no async runtime, no network code, and no `unsafe`
-   (`#![forbid(unsafe_code)]`).
+   no async runtime, no network code, and no `unsafe` in the core library
+   (`#![forbid(unsafe_code)]`). The optional memory-locking feature isolates
+   its small FFI boundary in the separate `keres-memlock` crate.
 
 ## Cryptographic primitives
 
@@ -163,16 +164,25 @@ copied together with the old key or config.
 
 ## Memory handling
 
-- Keys live in `Zeroizing<[u8; 32]>`; buffers containing secrets are zeroized
-  on drop.
+- Keys live in `Zeroizing` memory by default; buffers containing secrets are
+  zeroized on drop. With `memlock` enabled, the long-lived vault master key
+  is stored in a locked region instead (see below).
 - `Debug` for `Key` and `RecoveryCode` redacts the value.
 - Keys are not serialized, logged, or included in errors.
 - `Vault::lock` drops the in-memory master key.
+- The optional, off-by-default `memlock` Cargo feature moves the long-lived
+  vault master key into locked, core-dump-excluded memory where supported.
+  Locking failure is reported as `Error::MemoryLock` rather than falling back
+  silently. See [Memory locking](./memory-locking.md) for the platform matrix
+  and the exact scope.
 
-Keres does **not** use `mlock`, `madvise`, or core-dump suppression. With
-`#![forbid(unsafe_code)]`, those would require an audited unsafe boundary;
-they are on the roadmap. On a machine without encrypted swap, unlocked keys
-can reach disk.
+By default Keres does **not** use `mlock`, `madvise`, or core-dump suppression.
+On a machine without encrypted swap, unlocked keys can reach disk. Even with
+`memlock` enabled, only the master key's long-lived storage is protected:
+per-operation copies, derived subkeys, cipher key schedules, hibernation
+images, and platforms without per-page core-dump exclusion are outside its
+scope. The unsafe system-call boundary lives in the separate `keres-memlock`
+workspace crate, so the `keres` crate itself keeps `#![forbid(unsafe_code)]`.
 
 ## Filesystem and crash safety
 
@@ -243,8 +253,12 @@ only. Verification does not detect a rollback of the entire vault directory.
 
 ## Known limitations
 
-1. **No memory locking.** Keys can be swapped or captured in a core dump if
-   the OS allows it.
+1. **Memory locking is opt-in.** By default, keys can be swapped or captured
+   in a core dump if the OS allows it. The optional `memlock` feature locks
+   only the long-lived vault master key and excludes it from core dumps on
+   Linux/Android and FreeBSD/DragonFly; per-operation copies, hibernation,
+   and platforms without per-page exclusion remain uncovered. See
+   [Memory locking](./memory-locking.md).
 2. **No retroactive key rotation.** Rotation re-encrypts the current vault,
    but cannot reach copies an attacker already took.
 3. **No deniability.** The container magic and vault layout identify their
@@ -297,6 +311,10 @@ This list is also the starting point for quote requests.
    compaction, and migration.
 7. **API misuse resistance.** Whether the hardened public API makes it hard
    to reuse a key accidentally, skip authentication, or ignore an error.
+8. **Memory-locking boundary.** The small `keres-memlock` unsafe surface
+   behind the off-by-default `memlock` feature: page allocation, `mlock`/
+   `VirtualLock`, core-dump exclusion, wiping, cleanup, and failure behavior.
+   The main crate remains `#![forbid(unsafe_code)]`.
 
 Out of scope for the first audit: ORAM and access-pattern hiding, plausible
 deniability, network synchronization, and hardware-backed factors.

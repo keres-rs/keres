@@ -28,8 +28,11 @@ compatibility or convenience.
 - **External security audit.** A professional review of the container format,
   key hierarchy, and implementation. No amount of internal review substitutes
   for this.
-- **Memory locking.** Evaluate `mlock` and core-dump suppression behind a
-  small audited unsafe boundary, feature-gated and disabled by default.
+- **Memory locking.** The off-by-default `memlock` Cargo feature pins the
+  long-lived vault master key with `mlock`/`VirtualLock` and core-dump
+  exclusion where supported, behind the small `keres-memlock` unsafe
+  boundary. Audit this boundary and its platform coverage before treating it
+  as fully hardened; see [Memory locking](./memory-locking.md).
 - **Hardware-backed factors.** Optional TPM, Secure Enclave, or FIDO2
   `hmac-secret` support combined with a password. Plain password vaults remain
   the default.

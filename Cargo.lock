@@ -610,6 +610,7 @@ dependencies = [
  "filetime",
  "fs4",
  "hkdf",
+ "keres-memlock",
  "serde",
  "serde_json",
  "sha2",
@@ -629,6 +630,14 @@ dependencies = [
  "rpassword",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "keres-memlock"
+version = "0.9.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

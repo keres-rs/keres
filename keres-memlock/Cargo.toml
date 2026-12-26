@@ -1,0 +1,34 @@
+[package]
+name = "keres-memlock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Minimal page locking and core-dump exclusion for Keres master keys."
+license.workspace = true
+repository.workspace = true
+homepage = "https://keres-rs.github.io"
+documentation = "https://docs.rs/keres-memlock"
+keywords = ["encryption", "memory", "mlock", "security"]
+categories = ["memory-management", "cryptography"]
+
+[lib]
+name = "keres_memlock"
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[package.metadata.docs.rs]
+all-features = true

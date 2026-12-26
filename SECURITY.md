@@ -21,7 +21,7 @@ details.
 ## Supported versions
 
 Keres is pre-1.0. Security fixes go to the latest published release, currently
-the 0.7.x line, and are noted in [CHANGELOG.md](CHANGELOG.md).
+the 0.9.x line, and are noted in [CHANGELOG.md](CHANGELOG.md).
 
 Only the current container format is supported. Pre-rename Krypton containers
 and pre-0.4 formats are rejected with `Error::IncompatibleFormat`; decrypt
@@ -30,9 +30,10 @@ in place with `keres migrate`.
 
 ## Scope
 
-The security surface of this repository is the library in `src/` and the CLI
-in `keres-cli/`. The GUI and Python bindings are separate projects with their
-own reporting processes.
+The security surface of this repository is the library in `src/`, the
+optional memory-locking crate in `keres-memlock/`, and the CLI in `keres-cli/`.
+The GUI and Python bindings are separate projects with their own reporting
+processes.
 
 ## What Keres protects against
 
@@ -62,6 +63,11 @@ Under that model:
 - Rollback of an entire vault directory to an older valid copy. Content hashes
   and index generations detect a substituted blob for the same entry, but
   there is no hardware-backed anti-rollback counter.
+- Unlocked keys reaching swap or a core dump by default. The optional,
+  off-by-default `memlock` Cargo feature pins only the long-lived vault master
+  key in locked memory and excludes it from core dumps where supported;
+  per-operation copies, hibernation, and platforms without per-page exclusion
+  are not covered. See [Memory locking](docs/src/memory-locking.md).
 - Retroactive crypto-erasure. `Vault::erase` rotates the master key so old key
   material stops working against the vault, but a copy of a deleted blob
   captured earlier with the old key remains decryptable.

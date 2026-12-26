@@ -9,8 +9,11 @@
 //!
 //! # Design notes
 //!
-//! * All keys live in [`zeroize::Zeroizing`] memory and are overwritten when
-//!   dropped. Keys are passed by reference; no public API hands out raw key
+//! * By default all keys live in zeroizing memory and are overwritten when
+//!   dropped. With the optional `memlock` feature, a vault's long-lived
+//!   master key is stored in locked, swap-resistant memory instead; transient
+//!   copies made while generating or unwrapping it remain ordinary zeroizing
+//!   memory. Keys are passed by reference; no public API hands out raw key
 //!   bytes by value.
 //! * Every AEAD operation takes associated data (AAD). Callers bind all
 //!   unauthenticated header fields through AAD — this is what makes
@@ -25,7 +28,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::kdf::KdfParams;
@@ -40,32 +43,82 @@ pub const TAG_LEN: usize = 16;
 /// Raw salt length used by new (v3+) containers.
 pub const SALT_LEN: usize = 32;
 
-/// A 32-byte symmetric key stored in zeroizing memory.
-#[derive(Clone, ZeroizeOnDrop)]
-pub struct Key(Zeroizing<[u8; KEY_LEN]>);
+/// A 32-byte symmetric key stored in zeroizing memory by default, or in
+/// locked memory when it is a vault master key under the `memlock` feature.
+///
+/// With the optional `memlock` feature enabled, a vault's long-lived master
+/// key is stored in locked, swap-resistant memory (see [`crate::Error::MemoryLock`]).
+/// Cloning a key copies its bytes into ordinary zeroizing memory; short-lived
+/// per-operation copies and cipher key schedules are not protected.
+pub struct Key(KeyStorage);
+
+enum KeyStorage {
+    Inline(Zeroizing<[u8; KEY_LEN]>),
+    #[cfg(feature = "memlock")]
+    Locked(keres_memlock::LockedBytes<KEY_LEN>),
+}
+
+impl Clone for Key {
+    fn clone(&self) -> Self {
+        match &self.0 {
+            KeyStorage::Inline(bytes) => Self(KeyStorage::Inline(bytes.clone())),
+            #[cfg(feature = "memlock")]
+            KeyStorage::Locked(locked) => {
+                Self(KeyStorage::Inline(Zeroizing::new(*locked.expose())))
+            }
+        }
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for Key {}
 
 impl Key {
     /// Generates a fresh random key from the operating system CSPRNG.
     #[must_use]
     pub fn generate() -> Self {
-        Self(Zeroizing::new(random_key_bytes()))
+        Self(KeyStorage::Inline(Zeroizing::new(random_key_bytes())))
     }
 
     /// Constructs a key from existing bytes. The input is copied into
     /// zeroizing memory; callers are responsible for zeroing their own copy.
     #[must_use]
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(KeyStorage::Inline(Zeroizing::new(bytes)))
     }
 
     /// Borrows the raw key bytes.
     #[must_use]
     pub fn expose(&self) -> &[u8; KEY_LEN] {
-        &self.0
+        match &self.0 {
+            KeyStorage::Inline(bytes) => bytes,
+            #[cfg(feature = "memlock")]
+            KeyStorage::Locked(locked) => locked.expose(),
+        }
+    }
+
+    /// Moves this key into locked memory when the `memlock` feature is
+    /// enabled; otherwise returns it unchanged.
+    #[cfg(feature = "memlock")]
+    pub(crate) fn lock_in_memory(self) -> std::result::Result<Self, keres_memlock::Error> {
+        let Self(storage) = self;
+        match storage {
+            KeyStorage::Inline(bytes) => {
+                let locked = keres_memlock::LockedBytes::new_with(|dst| {
+                    dst.copy_from_slice(&bytes[..]);
+                })?;
+                Ok(Self(KeyStorage::Locked(locked)))
+            }
+            KeyStorage::Locked(locked) => Ok(Self(KeyStorage::Locked(locked))),
+        }
+    }
+
+    #[cfg(all(test, feature = "memlock"))]
+    pub(crate) fn is_locked_in_memory(&self) -> bool {
+        matches!(&self.0, KeyStorage::Locked(_))
     }
 
     pub(crate) fn cipher(&self) -> Result<Aes256Gcm> {
-        Aes256Gcm::new_from_slice(self.0.as_slice()).map_err(|_| Error::Encryption)
+        Aes256Gcm::new_from_slice(self.expose()).map_err(|_| Error::Encryption)
     }
 }
 
@@ -183,7 +236,7 @@ pub fn derive_key(password: &[u8], salt: &[u8], params: KdfParams) -> Result<Key
         .0
         .hash_password_into(password, salt, out.as_mut())
         .map_err(|_| Error::KeyDerivation)?;
-    Ok(Key(out))
+    Ok(Key(KeyStorage::Inline(out)))
 }
 
 /// Derives an independent per-object subkey from a master key using
@@ -197,7 +250,7 @@ pub(crate) fn derive_subkey(master: &Key, salt: &[u8], info: &[u8]) -> Key {
     let mut okm = Zeroizing::new([0u8; KEY_LEN]);
     hk.expand(info, okm.as_mut())
         .expect("32-byte OKM is valid for SHA-256");
-    Key(okm)
+    Key(KeyStorage::Inline(okm))
 }
 
 /// Constant-time equality comparison.
@@ -282,5 +335,29 @@ mod tests {
         let a = derive_subkey(&master, b"salt-a", b"info");
         let b = derive_subkey(&master, b"salt-b", b"info");
         assert_ne!(a.expose(), b.expose());
+    }
+
+    #[cfg(feature = "memlock")]
+    #[test]
+    fn memlock_locked_key_round_trips_and_clones_to_inline_memory() {
+        let key = Key::from_bytes([0x5a; KEY_LEN]).lock_in_memory().unwrap();
+        assert!(key.is_locked_in_memory());
+        assert_eq!(key.expose(), &[0x5a; KEY_LEN]);
+
+        let copy = key.clone();
+        assert!(!copy.is_locked_in_memory());
+        assert_eq!(copy.expose(), key.expose());
+    }
+
+    #[cfg(feature = "memlock")]
+    #[test]
+    fn memlock_locking_an_already_locked_key_is_idempotent() {
+        let key = Key::from_bytes([0x11; KEY_LEN])
+            .lock_in_memory()
+            .unwrap()
+            .lock_in_memory()
+            .unwrap();
+        assert!(key.is_locked_in_memory());
+        assert_eq!(key.expose(), &[0x11; KEY_LEN]);
     }
 }

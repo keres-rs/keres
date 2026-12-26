@@ -55,7 +55,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test -p keres --features memlock --locked
+
+      # The release publishes `keres-memlock` first; make sure it is also
+      # tested on its own before anything is uploaded.
+      - name: Test memory-locking crate
+        run: cargo test -p keres-memlock --locked
 
       # Compares the public API against the last published release. A breaking
       # change must be accompanied by a minor version bump, so a patch release
@@ -81,8 +88,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       # Exchanges the GitHub OIDC token for a short-lived crates.io token.
-      # Configure Trusted Publishing for both `keres` and `keres-cli` on
-      # crates.io, pointing at this repository and this workflow file.
+      # Configure Trusted Publishing for `keres-memlock`, `keres`, and
+      # `keres-cli` on crates.io, pointing at this repository and this workflow
+      # file.
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
@@ -97,6 +105,27 @@ jobs:
           published() {
             curl -fsS -A "$ua" "https://crates.io/api/v1/crates/$1/$VERSION" >/dev/null 2>&1
           }
+
+          if published keres-memlock; then
+            echo "keres-memlock $VERSION is already on crates.io; skipping"
+          else
+            echo "Publishing keres-memlock $VERSION"
+            cargo publish --locked -p keres-memlock
+          fi
+
+          # The library depends on the published memlock crate; wait for the
+          # index to make the new version visible before publishing it.
+          for attempt in $(seq 1 30); do
+            if published keres-memlock; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::keres-memlock $VERSION did not appear on crates.io in time"
+              exit 1
+            fi
+            echo "Waiting for keres-memlock $VERSION to be indexed (attempt $attempt/30)"
+            sleep 10
+          done
 
           if published keres; then
             echo "keres $VERSION is already on crates.io; skipping"

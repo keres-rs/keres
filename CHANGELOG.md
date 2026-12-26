@@ -4,6 +4,21 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Optional memory locking for the vault master key. The off-by-default
+  `memlock` Cargo feature stores the long-lived `KeyStore.master_key` in the
+  new `keres-memlock` workspace crate, using `mmap` + `mlock` on Unix and
+  `VirtualAlloc` + `VirtualLock` on Windows, with `MADV_DONTDUMP` on
+  Linux/Android and `MADV_NOCORE` on FreeBSD/DragonFly. The region is wiped
+  before unlock/unmap on `Vault::lock` or drop. Locking failure returns
+  `Error::MemoryLock` instead of falling back silently. The default build,
+  vault format, and `#![forbid(unsafe_code)]` in the core crate are unchanged.
+  Only the master key's long-lived storage is covered; see
+  `docs/src/memory-locking.md`.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

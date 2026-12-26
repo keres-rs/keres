@@ -69,8 +69,15 @@ configuration value. Common patterns:
 - Derive it from an application key only if that key is itself protected by
   the platform.
 
-Keres never writes the password or master key to disk. The master key lives
-in zeroizing memory and is scrubbed on `lock` or drop.
+Keres never writes the password or master key to disk. By default the master
+key lives in zeroizing memory and is scrubbed on `lock` or drop.
+
+Long-running applications can additionally enable the off-by-default
+`memlock` feature so the long-lived vault master key is held in locked memory,
+not written to swap, and excluded from core dumps where supported. It does not
+lock transient copies made while generating or unwrapping the master key,
+per-operation copies, or derived subkeys; see
+[Memory locking](./memory-locking.md).
 
 ## Blocking calls and async runtimes
 

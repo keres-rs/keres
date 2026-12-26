@@ -17,8 +17,9 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  # The repository root is a workspace containing the library and the CLI.
-  # Build just the CLI package so the output contains the `keres` binary.
+  # The repository root is a workspace containing the library, CLI, and
+  # memory-locking crates. Build just the CLI package so the output contains
+  # the `keres` binary.
   cargoBuildFlags = [
     "-p"
     "keres-cli"

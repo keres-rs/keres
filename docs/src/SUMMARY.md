@@ -36,6 +36,7 @@
 - [Multi-recipient keys](./multi-recipient.md)
 - [Rollback detection](./rollback-detection.md)
 - [Timing and count hardening](./timing-hardening.md)
+- [Memory locking](./memory-locking.md)
 
 # Project
 
