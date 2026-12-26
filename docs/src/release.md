@@ -210,7 +210,7 @@ deliberate: a release must not fall back to an auto-generated pull-request
 list. Preview the body for the current workspace version with:
 
 ```console
-$ python3 packaging/release_notes.py --version 0.9.0 --tag v0.9.0
+$ python3 packaging/release_notes.py --version 0.9.1 --tag v0.9.1
 ```
 
 The generator and collector have unit tests in
@@ -226,7 +226,7 @@ advisory: if GitHub is unavailable the release still proceeds, and the
 steps locally with:
 
 ```console
-$ python3 packaging/contributors.py --version 0.9.0 --output /tmp/contributors.json
-$ python3 packaging/release_notes.py --version 0.9.0 \
+$ python3 packaging/contributors.py --version 0.9.1 --output /tmp/contributors.json
+$ python3 packaging/release_notes.py --version 0.9.1 \
     --contributors /tmp/contributors.json
 ```

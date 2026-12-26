@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "keres"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "keres-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "keres",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "keres-memlock"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
