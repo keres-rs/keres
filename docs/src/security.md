@@ -201,8 +201,11 @@ workspace crate, so the `keres` crate itself keeps `#![forbid(unsafe_code)]`.
   deletion leaves a pruneable orphan.
 - Replaces are copy-on-write: a new blob and entry ID are written, the index
   is committed, and only then is the old blob deleted.
-- Rotation and index compaction are journaled; the next lock acquisition
-  completes or rolls back an interrupted run.
+- Rotation and index compaction are journaled; the next authenticated lock
+  acquisition completes or rolls back an interrupted run. Journal integrity is
+  authenticated with HMAC-SHA256 under a master-derived key, and metadata
+  inputs (`vault.config`, recovery kits, and both journals) are read with
+  bounded size limits so hostile files cannot force unbounded allocations.
 - Vault access uses non-blocking advisory locks (`flock` on Unix,
   `LockFileEx` on Windows). Writers lock exclusively, readers share the lock,
   and contention returns `Error::VaultBusy`.

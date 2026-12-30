@@ -9,11 +9,13 @@
 //!
 //! Rotation follows the same rule as every other mutation: new data first,
 //! commit last. It additionally writes a small `vault.rotate` journal before
-//! the manifest swap. The journal records the new (wrapped) config and the
-//! SHA-256 of the staged manifest — never a plaintext key. If the process
-//! dies after the journal is written, [`recover`] finishes the prepare/swap
-//! sequence on the next unlock; if it dies before, the old vault is untouched
-//! and the staged blobs are ordinary orphans for `prune_orphans`.
+//! switching `vault.config`. The journal records the new (wrapped) config,
+//! the SHA-256 of the staged manifest, and the old blob paths — never a
+//! plaintext key. The journal is authenticated with a key derived from the
+//! new master, so [`recover`] only completes the swap and performs cleanup
+//! after the new password unlocks the installed config and the journal MAC
+//! verifies. A crash before the config switch is rolled back safely on the
+//! next unlock; staged blobs remain ordinary orphans for `prune_orphans`.
 //!
 //! # Credentials
 //!
@@ -22,7 +24,7 @@
 //! key and cannot survive, so they are invalidated (the kit file is removed).
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -31,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::crypto::Key;
+use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
 use crate::faults;
 use crate::fsutil;
@@ -46,7 +48,13 @@ use super::file_ops as blobs;
 /// Journal file written before the manifest swap.
 const JOURNAL_FILE: &str = "vault.rotate";
 /// Journal schema version.
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
+/// Upper bound on accepted `vault.rotate` JSON.
+const MAX_JOURNAL_LEN: u64 = 64 * 1024 * 1024;
+/// Domain separation for the journal MAC key.
+const JOURNAL_MAC_SALT: &[u8] = b"keres-vault-rotation-journal-salt-v2";
+/// Domain separation for the journal MAC payload.
+const JOURNAL_MAC_INFO: &[u8] = b"keres-vault-rotation-journal-v2";
 
 /// Outcome of a successful deep rotation.
 #[derive(Debug, Default, Clone)]
@@ -67,13 +75,43 @@ pub struct RotationReport {
 #[derive(Serialize, Deserialize)]
 struct Journal {
     version: u32,
-    manifest_sha256: String,
+    manifest_sha256: [u8; 32],
     config: String,
     /// Vault-relative paths of blobs encrypted under the old master. Recovery
     /// deletes them after the swap so an interrupted rotation cannot leave
     /// old-key ciphertext behind.
     #[serde(default)]
     old_blobs: Vec<String>,
+    /// HMAC-SHA256 over the journal fields under the new master key. Recovery
+    /// requires the key that matches the installed config before it trusts any
+    /// journal-controlled path or performs destructive cleanup.
+    mac: [u8; 32],
+}
+
+#[derive(Serialize)]
+struct JournalMacInput<'a> {
+    version: u32,
+    manifest_sha256: &'a [u8; 32],
+    config: &'a str,
+    old_blobs: &'a [String],
+}
+
+fn journal_mac(
+    master: &Key,
+    version: u32,
+    manifest_sha256: &[u8; 32],
+    config: &str,
+    old_blobs: &[String],
+) -> Result<[u8; 32]> {
+    let payload = serde_json::to_vec(&JournalMacInput {
+        version,
+        manifest_sha256,
+        config,
+        old_blobs,
+    })
+    .map_err(|_| Error::InvalidVault)?;
+    let key = crypto::derive_subkey(master, JOURNAL_MAC_SALT, JOURNAL_MAC_INFO);
+    Ok(crypto::hmac_sha256(key.expose(), &payload))
 }
 
 /// Whether an interrupted rotation left a journal behind.
@@ -139,11 +177,11 @@ pub(crate) fn run(
     }
 
     let manifest_blob = manifest::encode(&new_files, new_master, 1, padding)?;
-    let digest = sha256_hex(&manifest_blob);
+    let digest = sha256_bytes(&manifest_blob);
     fsutil::atomic_write(&next_manifest_path(vault_dir), &manifest_blob)?;
 
     let config_json = super::encode_config(new_config)?;
-    let old_blobs = old_files
+    let old_blobs: Vec<String> = old_files
         .values()
         .map(|old| {
             let path = blobs::blob_path(vault_dir, old_master, &old.id);
@@ -153,24 +191,40 @@ pub(crate) fn run(
                 .to_string()
         })
         .collect();
+    let mac = journal_mac(
+        new_master,
+        JOURNAL_VERSION,
+        &digest,
+        &config_json,
+        &old_blobs,
+    )?;
     let journal = Journal {
         version: JOURNAL_VERSION,
         manifest_sha256: digest,
         config: config_json.clone(),
         old_blobs,
+        mac,
     };
     let journal_json = serde_json::to_vec(&journal).map_err(|_| Error::InvalidVault)?;
+    if journal_json.len() as u64 > MAX_JOURNAL_LEN {
+        return Err(Error::Operation(
+            "rotation journal exceeds the size limit".into(),
+        ));
+    }
 
-    // Commit point. From here on, recovery can finish the swap without the
-    // old master (and therefore without the old password).
+    // Commit point: the journal is durable, then the config is switched to
+    // the new master. Recovery only trusts the journal when the installed
+    // config matches it and the MAC verifies under the new master.
     fsutil::atomic_write(&journal_path(vault_dir), &journal_json)?;
+    faults::hit();
+
+    fsutil::atomic_write(&vault_dir.join("vault.config"), config_json.as_bytes())?;
     faults::hit();
 
     std::fs::rename(next_manifest_path(vault_dir), manifest::path(vault_dir))?;
     faults::hit();
     fsutil::sync_dir(&vault_dir.join("d"));
 
-    fsutil::atomic_write(&vault_dir.join("vault.config"), config_json.as_bytes())?;
     report.recovery_kit_removed = recovery::exists(vault_dir);
     recovery::remove(vault_dir)?;
     faults::hit();
@@ -194,19 +248,30 @@ pub(crate) fn run(
     Ok(report)
 }
 
+/// Drops any staged manifest when no rotation journal exists.
+///
+/// Safe to call before authentication: only a staging file is removed, never
+/// canonical state.
+pub(crate) fn cleanup_orphans(vault_dir: &Path) {
+    if !pending(vault_dir) {
+        let _ = fs::remove_file(next_manifest_path(vault_dir));
+    }
+}
+
 /// Completes or rolls back an interrupted rotation.
 ///
-/// Safe to call with no journal. The caller must hold the exclusive lock.
-pub(crate) fn recover(vault_dir: &Path) -> Result<()> {
+/// The caller must supply the master key that authenticated the current
+/// `vault.config` and hold the exclusive lock. A journal is only trusted for
+/// cleanup when the installed config matches it and its MAC verifies under
+/// `master`; otherwise only the staged manifest and journal are discarded.
+pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
     let journal_path = journal_path(vault_dir);
-    let json = match fs::read_to_string(&journal_path) {
-        Ok(json) => json,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Nothing was committed; drop any staged manifest.
+    let json = match fsutil::read_to_string_bounded(&journal_path, MAX_JOURNAL_LEN)? {
+        Some(json) => json,
+        None => {
             let _ = fs::remove_file(next_manifest_path(vault_dir));
             return Ok(());
         }
-        Err(e) => return Err(e.into()),
     };
 
     let journal: Journal = serde_json::from_str(&json).map_err(|_| Error::InvalidVault)?;
@@ -218,45 +283,61 @@ pub(crate) fn recover(vault_dir: &Path) -> Result<()> {
         return Err(Error::InvalidVault);
     }
 
-    let canonical = manifest::path(vault_dir);
-    let next = next_manifest_path(vault_dir);
-    let expected = journal.manifest_sha256.as_str();
-    let canonical_matches = file_sha256(&canonical).as_deref() == Some(expected);
-    let next_matches = file_sha256(&next).as_deref() == Some(expected);
-
-    if !canonical_matches && !next_matches {
-        // The staged manifest is gone or damaged; the old canonical manifest
-        // is still authoritative, so roll back rather than install a config
-        // that cannot read it.
-        let _ = fs::remove_file(&next);
+    let installed =
+        fsutil::read_to_string_bounded(&vault_dir.join("vault.config"), super::MAX_CONFIG_LEN)?;
+    if installed.as_deref() != Some(journal.config.as_str()) {
+        // The credential switch never happened (or the config does not match
+        // the journal). The old vault is authoritative: discard only the
+        // staged manifest and journal, never canonical data, kits or blobs.
+        let _ = fs::remove_file(next_manifest_path(vault_dir));
         fsutil::remove_file_if_exists(&journal_path)?;
         return Ok(());
     }
 
-    if next_matches {
-        if canonical_matches {
-            let _ = fs::remove_file(&next);
-        } else {
-            fs::rename(&next, &canonical)?;
-            fsutil::sync_dir(&vault_dir.join("d"));
-        }
+    let expected_mac = journal_mac(
+        master,
+        journal.version,
+        &journal.manifest_sha256,
+        &journal.config,
+        &journal.old_blobs,
+    )?;
+    if !crypto::secure_compare(&expected_mac, &journal.mac) {
+        return Err(Error::Authentication);
     }
 
-    fsutil::atomic_write(&vault_dir.join("vault.config"), journal.config.as_bytes())?;
+    let canonical = manifest::path(vault_dir);
+    let next = next_manifest_path(vault_dir);
+    let canonical_matches =
+        manifest::authentic_snapshot_hash(&canonical, master) == Some(journal.manifest_sha256);
+    let next_matches =
+        manifest::authentic_snapshot_hash(&next, master) == Some(journal.manifest_sha256);
+
+    if next_matches && !canonical_matches {
+        fs::rename(&next, &canonical)?;
+        fsutil::sync_dir(&vault_dir.join("d"));
+    } else if !canonical_matches && !next_matches {
+        // The staged manifest is gone or damaged. Leave the journal and all
+        // other evidence in place rather than deleting anything unreviewed.
+        return Err(Error::InvalidVault);
+    }
+
+    // The snapshot is authenticated under the new master before any cleanup.
+    fsutil::remove_file_if_exists(&next)?;
     recovery::remove(vault_dir)?;
     // The old log belonged to the pre-rotation snapshot/master.
     index_log::remove_all(vault_dir)?;
-    // The old master is no longer available here, but the journal records the
-    // old blob paths so recovery can still remove old-key ciphertext.
+    // The old master is no longer available here, but the authenticated
+    // journal records the old blob paths so recovery can still remove
+    // old-key ciphertext.
     remove_journal_blobs(vault_dir, &journal.old_blobs);
     fsutil::remove_file_if_exists(&journal_path)?;
     Ok(())
 }
 
-/// Deletes old-key blobs listed in a rotation journal.
+/// Deletes old-key blobs listed in an authenticated rotation journal.
 ///
-/// The journal is unauthenticated, so only paths that look like vault blobs
-/// under `d/` are accepted; anything else is ignored.
+/// Even though callers verify the journal MAC first, only paths that look like
+/// vault blobs under `d/` are accepted; anything else is ignored.
 fn remove_journal_blobs(vault_dir: &Path, rels: &[String]) {
     for rel in rels {
         let path = Path::new(rel);
@@ -374,17 +455,10 @@ impl Read for ChannelReader {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn file_sha256(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).ok()?;
-    Some(format!("{:x}", hasher.finalize()))
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
@@ -393,7 +467,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::kdf::KdfParams;
-    use crate::vault::Vault;
+    use crate::vault::{encode_config, Vault};
 
     fn make_vault(tag: &str) -> (tempfile::TempDir, Vault) {
         let dir = tempfile::Builder::new().prefix(tag).tempdir().unwrap();
@@ -488,9 +562,9 @@ mod tests {
         vault.add(&src, None).unwrap();
         let dir = vault.path().to_path_buf();
 
-        // Reproduce a crash after the manifest swap but before the config
-        // write: build the new blobs/manifest/journal, swap the manifest, and
-        // leave the old config in place.
+        // Reproduce a crash after the config switch but before the manifest
+        // swap and cleanup: build the journal, write the new config, and leave
+        // the staged manifest in place.
         let config =
             VaultConfig::parse(&std::fs::read_to_string(dir.join("vault.config")).unwrap())
                 .unwrap();
@@ -516,17 +590,22 @@ mod tests {
             new_files.insert(path.clone(), meta);
         }
         let blob = manifest::encode(&new_files, &new_master, 1, Padding::None).unwrap();
+        let digest = sha256_bytes(&blob);
+        let config_json = encode_config(&new_config).unwrap();
+        let mac = journal_mac(&new_master, JOURNAL_VERSION, &digest, &config_json, &[]).unwrap();
         fsutil::atomic_write(&next_manifest_path(&dir), &blob).unwrap();
         let journal = Journal {
             version: JOURNAL_VERSION,
-            manifest_sha256: sha256_hex(&blob),
-            config: serde_json::to_string_pretty(&new_config).unwrap(),
+            manifest_sha256: digest,
+            config: config_json.clone(),
             old_blobs: Vec::new(),
+            mac,
         };
         fsutil::atomic_write(&journal_path(&dir), &serde_json::to_vec(&journal).unwrap()).unwrap();
-        std::fs::rename(next_manifest_path(&dir), manifest::path(&dir)).unwrap();
+        fsutil::atomic_write(&dir.join("vault.config"), config_json.as_bytes()).unwrap();
 
-        // The next unlock completes the rotation before reading the config.
+        // The next unlock authenticates the journal with the new master and
+        // completes the manifest swap before reading the index.
         let mut recovered = Vault::new(dir.clone());
         recovered.unlock("rotated").unwrap();
         assert!(!pending(&dir));
@@ -538,25 +617,170 @@ mod tests {
     }
 
     #[test]
-    fn journal_without_a_valid_staged_manifest_rolls_back() {
-        let (_tmp, mut vault) = make_vault("rotaterollback");
+    fn forged_journal_with_old_config_cannot_replace_config_or_delete_data() {
+        let (tmp, mut vault) = make_vault("rotateforged");
+        let src = tmp.path().join("a.txt");
+        std::fs::write(&src, b"keep me").unwrap();
+        vault.add(&src, None).unwrap();
+        let _kit = vault.create_recovery_kit("old-password").unwrap();
         let dir = vault.path().to_path_buf();
+        let old_master = vault.require_unlocked().unwrap();
+
+        let old_files = manifest::load(&dir, &old_master).unwrap();
+        let old_entry = old_files.values().next().unwrap();
+        let old_blob = blobs::blob_path(&dir, &old_master, &old_entry.id);
+        let old_blob_rel = old_blob
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let manifest_digest = sha256_bytes(&std::fs::read(manifest::path(&dir)).unwrap());
+
+        let attacker_master = Key::generate();
+        let attacker_config =
+            VaultConfig::new(&attacker_master, "attacker", KdfParams::new()).unwrap();
+        let attacker_json = encode_config(&attacker_config).unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            manifest_sha256: manifest_digest,
+            config: attacker_json,
+            old_blobs: vec![old_blob_rel],
+            mac: [0u8; 32],
+        };
+        fsutil::atomic_write(&journal_path(&dir), &serde_json::to_vec(&journal).unwrap()).unwrap();
+        fsutil::atomic_write(&next_manifest_path(&dir), b"staged").unwrap();
+
         vault.lock();
+        let mut reopened = Vault::new(dir.clone());
+        reopened.unlock("old-password").unwrap();
+
+        // Only the staged manifest and journal are dropped; config, recovery
+        // kit, canonical manifest and old blobs stay intact.
+        assert!(!pending(&dir));
+        assert!(!next_manifest_path(&dir).exists());
+        assert!(dir.join("vault.recovery").is_file());
+        assert!(old_blob.is_file());
+        assert!(Vault::new(dir.clone()).unlock("attacker").is_err());
+
+        let out = tmp.path().join("out.txt");
+        reopened.extract("a.txt", &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn committed_journal_with_bad_mac_fails_without_cleanup() {
+        let (_tmp, mut vault) = make_vault("rotatebadmac");
+        let dir = vault.path().to_path_buf();
+        let old_master = vault.require_unlocked().unwrap();
+        let old_files = manifest::load(&dir, &old_master).unwrap();
+        let old_entry = old_files.values().next();
+        let _kit = vault.create_recovery_kit("old-password").unwrap();
 
         let new_master = Key::generate();
         let new_config = VaultConfig::new(&new_master, "rotated", KdfParams::new()).unwrap();
+        let config_json = encode_config(&new_config).unwrap();
+        let manifest_digest = sha256_bytes(&std::fs::read(manifest::path(&dir)).unwrap());
+        let mut old_blobs = Vec::new();
+        if let Some(entry) = old_entry {
+            let path = blobs::blob_path(&dir, &old_master, &entry.id);
+            old_blobs.push(
+                path.strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
         let journal = Journal {
             version: JOURNAL_VERSION,
-            manifest_sha256: "00".repeat(32),
-            config: serde_json::to_string_pretty(&new_config).unwrap(),
-            old_blobs: Vec::new(),
+            manifest_sha256: manifest_digest,
+            config: config_json.clone(),
+            old_blobs,
+            mac: [0x42u8; 32],
         };
         fsutil::atomic_write(&journal_path(&dir), &serde_json::to_vec(&journal).unwrap()).unwrap();
+        fsutil::atomic_write(&dir.join("vault.config"), config_json.as_bytes()).unwrap();
 
-        // No staged manifest exists, so recovery keeps the old vault.
-        let mut reopened = Vault::new(dir.clone());
-        reopened.unlock("old-password").unwrap();
-        assert!(!pending(&dir));
-        assert!(Vault::new(dir).unlock("rotated").is_err());
+        vault.lock();
+        let err = Vault::new(dir.clone()).unlock("rotated").unwrap_err();
+        assert!(matches!(err, Error::Authentication));
+        assert!(pending(&dir));
+        assert!(dir.join("vault.recovery").is_file());
+        if let Some(entry) = old_entry {
+            assert!(blobs::blob_path(&dir, &old_master, &entry.id).is_file());
+        }
+    }
+
+    #[test]
+    fn oversized_rotation_journal_is_rejected_without_cleanup() {
+        let (_tmp, mut vault) = make_vault("rotateoversize");
+        let dir = vault.path().to_path_buf();
+        let _kit = vault.create_recovery_kit("old-password").unwrap();
+        let config_before = std::fs::read(dir.join("vault.config")).unwrap();
+        let manifest_before = std::fs::read(manifest::path(&dir)).unwrap();
+        vault.lock();
+
+        let marker = std::fs::File::create(journal_path(&dir)).unwrap();
+        marker.set_len(MAX_JOURNAL_LEN + 1).unwrap();
+
+        let err = Vault::new(dir.clone()).unlock("old-password").unwrap_err();
+        assert!(matches!(err, Error::InvalidVault));
+        assert!(pending(&dir));
+        assert!(dir.join("vault.recovery").is_file());
+        assert_eq!(
+            std::fs::read(dir.join("vault.config")).unwrap(),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read(manifest::path(&dir)).unwrap(),
+            manifest_before
+        );
+    }
+
+    #[test]
+    fn committed_journal_with_mismatched_snapshot_fails_without_cleanup() {
+        let (_tmp, mut vault) = make_vault("rotatesnapmismatch");
+        let src = _tmp.path().join("a.txt");
+        std::fs::write(&src, b"payload").unwrap();
+        vault.add(&src, None).unwrap();
+        let dir = vault.path().to_path_buf();
+        let old_master = vault.require_unlocked().unwrap();
+        let old_files = manifest::load(&dir, &old_master).unwrap();
+        let old_entry = old_files.values().next().unwrap();
+        let old_blob = blobs::blob_path(&dir, &old_master, &old_entry.id);
+        let _kit = vault.create_recovery_kit("old-password").unwrap();
+
+        let new_master = Key::generate();
+        let new_config = VaultConfig::new(&new_master, "rotated", KdfParams::new()).unwrap();
+        let config_json = encode_config(&new_config).unwrap();
+        let wrong_digest = [0x11u8; 32];
+        let old_blob_rel = old_blob
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mac = journal_mac(
+            &new_master,
+            JOURNAL_VERSION,
+            &wrong_digest,
+            &config_json,
+            std::slice::from_ref(&old_blob_rel),
+        )
+        .unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            manifest_sha256: wrong_digest,
+            config: config_json.clone(),
+            old_blobs: vec![old_blob_rel],
+            mac,
+        };
+        fsutil::atomic_write(&journal_path(&dir), &serde_json::to_vec(&journal).unwrap()).unwrap();
+        fsutil::atomic_write(&dir.join("vault.config"), config_json.as_bytes()).unwrap();
+
+        vault.lock();
+        let err = Vault::new(dir.clone()).unlock("rotated").unwrap_err();
+        assert!(matches!(err, Error::InvalidVault));
+        assert!(pending(&dir));
+        assert!(dir.join("vault.recovery").is_file());
+        assert!(old_blob.is_file());
     }
 }

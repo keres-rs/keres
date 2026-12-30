@@ -403,33 +403,39 @@ under the new password; other keyslots, all X25519 recipients, and the
 recovery kit wrapped the old master key and are discarded.
 
 Rotation writes `d/.manifest.enc.next`, then a small `vault.rotate` journal
-containing the new config (already wrapped) and the SHA-256 of the staged
-manifest — never a plaintext key:
+containing the new config (already wrapped), the SHA-256 of the staged
+manifest, and an HMAC-SHA256 tag — never a plaintext key:
 
 ```json
 {
-  "version": 1,
-  "manifest_sha256": "…64 hex…",
+  "version": 2,
+  "manifest_sha256": ["…32 bytes…"],
   "config": "{…v4 config…}",
-  "old_blobs": ["d/ab/cd….enc", "…"]
+  "old_blobs": ["d/ab/cd….enc", "…"],
+  "mac": ["…32 bytes…"]
 }
 ```
 
-The journal write is the commit point. After it, the staged manifest is
-renamed over `.manifest.enc`, the config is replaced, the old recovery kit is
-removed, and the journal is deleted. If the process dies after the journal but
-before completion, the next operation that opens the vault finishes the swap:
-it compares the journal hash against the canonical and staged manifests,
-promotes the staged one when it matches, and installs the config. If neither
-manifest matches, the rotation is rolled back and the journal is discarded.
-Before the journal exists, the old vault is untouched and the staged blobs are
-ordinary orphans for `prune_orphans`.
+The MAC key is derived from the new master key and covers the version,
+manifest hash, config, and `old_blobs`. The journal is the commit point, but
+it is only trusted during recovery after the installed `vault.config`
+authenticates the caller and matches the journal's config; the MAC and the
+snapshot are then verified under that master key. After the journal, the new
+config is installed, the staged manifest is renamed over `.manifest.enc`, the
+old recovery kit is removed, the old index log is reset, old-key blobs are
+deleted, and the journal is removed. If the process dies before the config
+switch, the next unlock discards only the staged manifest and journal. If it
+dies after the switch, unlocking with the new credential verifies the journal
+and authenticated staged snapshot before completing the swap and cleanup. A
+journal that fails verification is rejected without modifying canonical
+state. Before the journal exists, the old vault is untouched and the staged
+blobs are ordinary orphans for `prune_orphans`.
 
 `old_blobs` lists the old-key ciphertext paths so recovery can delete them
 even though the old master is no longer available. Only paths under `d/`
 ending in `.enc` (other than `.manifest.enc`) are accepted. Rotation removes
 them best-effort after the swap; leftovers are reclaimed by
-`verify --prune`.
+`verify --prune`. The journal is read with a bounded size limit.
 
 `Vault::erase` reuses this machinery: the entry to erase is added to the
 rotation's removed set, so omission and re-encryption commit together. If
@@ -519,10 +525,12 @@ never be dropped by a snapshot swap that did not include it.
 
 When the log reaches 512 records or 8 MiB, the next save compacts it: a fresh
 snapshot is written, a new empty log is created that names it by SHA-256, and
-the old log is removed. Compaction is journaled in `d/.index.compact`; an
-interrupted compaction is finished on the next lock acquisition. Deep rotation
-and migration install a new snapshot and remove any log encrypted under the
-old index key.
+the old log is removed. Compaction is journaled in `d/.index.compact`; the
+journal is authenticated with an HMAC-SHA256 tag derived from the master key
+and read with a bounded size limit. An interrupted compaction is finished on
+the next authenticated lock acquisition only after the journal MAC and the
+snapshot under the master key verify. Deep rotation and migration install a
+new snapshot and remove any log encrypted under the old index key.
 
 Version 2 manifests are rejected by the reader with `MigrationRequired` (and
 an empty ID in a v3 or v4 manifest is rejected as `InvalidVault`; IDs are the

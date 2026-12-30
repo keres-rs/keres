@@ -4,6 +4,20 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- Authenticate the rotation (`vault.rotate`) and compaction
+  (`.index.compact`) crash-recovery journals with HMAC-SHA256 under keys
+  derived from the vault master, and verify them only after the installed
+  config authenticates the caller. Recovery no longer trusts journal-supplied
+  configs, blob paths, snapshot hashes, or staging files without that check,
+  preventing forged journals from replacing the config, skipping commits, or
+  deleting data.
+- Bound metadata reads for `vault.config`, recovery kits, and both recovery
+  journals to fixed size limits before allocation.
+
 ## [0.9.1] - 2026-12-26
 
 ### Added

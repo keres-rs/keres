@@ -11,7 +11,6 @@
 //! offline guess, but no human-memorable input is involved.
 
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,8 @@ use crate::kdf::KdfParams;
 
 /// Wrapped-master file stored beside `vault.config`.
 const RECOVERY_FILE: &str = "vault.recovery";
+/// Upper bound on accepted `vault.recovery` JSON.
+const MAX_RECOVERY_LEN: u64 = 1024 * 1024;
 /// Current recovery-file schema version.
 const RECOVERY_VERSION: u32 = 1;
 /// AAD binding the wrapped master to this purpose.
@@ -137,15 +138,15 @@ fn recovery_path(vault_dir: &Path) -> PathBuf {
 }
 
 fn load(vault_dir: &Path) -> Result<RecoveryFile> {
-    let json = match fs::read_to_string(recovery_path(vault_dir)) {
-        Ok(json) => json,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Operation(
-                "no recovery kit exists for this vault".into(),
-            ))
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let json =
+        match crate::fsutil::read_to_string_bounded(&recovery_path(vault_dir), MAX_RECOVERY_LEN)? {
+            Some(json) => json,
+            None => {
+                return Err(Error::Operation(
+                    "no recovery kit exists for this vault".into(),
+                ))
+            }
+        };
     parse(&json)
 }
 
@@ -416,6 +417,18 @@ mod tests {
             Err(Error::Authentication)
         ));
         assert!(!vault.has_recovery_kit());
+    }
+
+    #[test]
+    fn oversized_recovery_file_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = std::fs::File::create(dir.join(RECOVERY_FILE)).unwrap();
+        marker.set_len(MAX_RECOVERY_LEN + 1).unwrap();
+
+        let err = Vault::new(dir).recover("whatever", "new pw").unwrap_err();
+        assert!(matches!(err, Error::InvalidVault));
     }
 
     #[test]
