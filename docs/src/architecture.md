@@ -285,6 +285,7 @@ myvault/
 ├── vault.config              bootstrap JSON: keyslots wrapping the master key
 ├── vault.recovery            optional second wrapping (recovery kit)
 ├── vault.rotate              transient deep-rotation journal
+├── vault.init                transient initialization marker
 ├── vault.lock                advisory inter-process lock (empty)
 └── d/
     ├── .manifest.enc         compacted index snapshot (kind-0 container)
@@ -553,7 +554,7 @@ Load semantics:
 
 | API | Behavior |
 |---|---|
-| `init(pw)` | Creates the directory (mode `0700`) and empty index snapshot, then writes the config; refuses to clobber a config-less vault that still has a recovery kit |
+| `init(pw)` | Creates the directory (mode `0700`), a bounded `vault.init` marker naming the empty snapshot, then the snapshot and finally the config commit; retries an interrupted init only when the marker matches the snapshot and no other vault state exists; refuses to clobber a config-less vault with an unrelated index, index log, blobs, or recovery kit. A failed init scrubs the in-memory master key |
 | `unlock` / `lock` | Unwraps the master into memory / drops it |
 | `add(src, name)` | Validates a single-component root name, rejects collisions, pre-flights directories, writes every blob via temp + rename, appends the index batch last |
 | `replace(src, name)` | Writes a fresh blob under a new entry ID (copy-on-write), appends the index record, then deletes the old blob; directory entries are rejected |
@@ -617,8 +618,9 @@ state.
   lock acquisition; staged files without a journal are deleted.
 
 These claims are exercised by a crash-injection matrix that aborts a child
-process at every durable checkpoint of add, replace, remove, rename, batch,
-directory add, and compaction, then reopens the vault and verifies it. See
+process at every durable checkpoint of init, add, replace, remove, rename,
+batch, directory add, compaction, rotation, recovery, recipient changes, and
+migration, then reopens the vault and verifies it. See
 [Crash safety](./crash-safety.md) for the method, the covered scenarios, and
 the remaining gaps.
 

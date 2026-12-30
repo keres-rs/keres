@@ -29,6 +29,7 @@ The checkpoints cover:
 
 - creating, writing, syncing, and renaming an atomic temp file, plus the
   parent-directory sync;
+- writing the initialization marker, initial snapshot, and config commit;
 - writing entry blobs and directory placeholders;
 - truncating a torn log tail and appending a new record (`write_all` and
   `sync_data`);
@@ -56,6 +57,7 @@ harness only uses public API calls plus process spawning, copying, and
 
 | Scenario | Pre-state | Mutation | Invariant checked after every crash point |
 |---|---|---|---|
+| `init` | empty directory | initialize a new vault | replay `init` when no config was committed and unlock when it was; marker is cleaned up and the empty index verifies |
 | `add` | `keep.txt` | add `new.txt` | `keep.txt` readable; index verifies; `new.txt` either fully present or absent |
 | `replace` | `keep.txt`, `target.txt` | replace `target.txt` | old or new contents, never a mix; `keep.txt` unchanged |
 | `remove` | `keep.txt`, `target.txt` | remove `target.txt` | index never references a deleted blob; `keep.txt` unchanged |
@@ -78,8 +80,9 @@ Covered:
 
 - every single-step crash in the listed mutation paths, including crashes
   between two renames and between a commit and its cleanup;
-- re-running a migration that crashed before its cut-over, and finishing an
-  interrupted rotation or recovery transition;
+- retrying `init` after a crash before the config commit, re-running a
+  migration that crashed before its cut-over, and finishing an interrupted
+  rotation or recovery transition;
 - recovery of interrupted compaction and rotation journals on the next open;
 - torn final log records: replay stops at the last valid record and the next
   append truncates the tail;

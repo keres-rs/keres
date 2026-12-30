@@ -79,11 +79,12 @@ pub(crate) fn restore_metadata(
     Ok(())
 }
 
-/// Reads a UTF-8 text file, refusing anything longer than `max_len` bytes.
+/// Reads a file, refusing anything longer than `max_len` bytes.
 ///
-/// Returns `Ok(None)` when the file does not exist. The size is enforced while
-/// reading, so a hostile file cannot force an unbounded allocation.
-pub(crate) fn read_to_string_bounded(path: &Path, max_len: u64) -> Result<Option<String>> {
+/// Returns `Ok(None)` when the file does not exist. The size is enforced both
+/// from metadata and while reading, so a hostile file cannot force an
+/// unbounded allocation.
+pub(crate) fn read_bounded(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -102,6 +103,17 @@ pub(crate) fn read_to_string_bounded(path: &Path, max_len: u64) -> Result<Option
     if bytes.len() as u64 > max_len {
         return Err(Error::InvalidVault);
     }
+    Ok(Some(bytes))
+}
+
+/// Reads a UTF-8 text file, refusing anything longer than `max_len` bytes.
+///
+/// Returns `Ok(None)` when the file does not exist. The size is enforced while
+/// reading, so a hostile file cannot force an unbounded allocation.
+pub(crate) fn read_to_string_bounded(path: &Path, max_len: u64) -> Result<Option<String>> {
+    let Some(bytes) = read_bounded(path, max_len)? else {
+        return Ok(None);
+    };
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| Error::InvalidVault)
@@ -232,7 +244,7 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
 }
 
 /// Removes a file if it exists; missing files are not an error here.
-pub(crate) fn remove_file_if_exists(path: &PathBuf) -> Result<()> {
+pub(crate) fn remove_file_if_exists(path: &Path) -> Result<()> {
     faults::hit();
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
