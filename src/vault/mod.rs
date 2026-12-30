@@ -31,6 +31,8 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::crypto::{self, Key};
 use crate::error::{Error, Result};
 use crate::faults;
@@ -40,6 +42,72 @@ use crate::sanitize;
 /// Upper bound on accepted `vault.config` JSON, guarding against a hostile
 /// on-disk file forcing a huge allocation. Real configs are a few KiB.
 pub(crate) const MAX_CONFIG_LEN: u64 = 1024 * 1024;
+
+/// Transient marker written during `init` so a crash before the config commit
+/// can be retried without clobbering an unrelated config-less index.
+const INIT_MARKER_FILE: &str = "vault.init";
+/// Schema version of the transient init marker.
+const INIT_MARKER_VERSION: u32 = 1;
+/// Upper bound on accepted `vault.init` marker JSON.
+const MAX_INIT_MARKER_LEN: u64 = 1024;
+
+#[derive(Serialize, Deserialize)]
+struct InitMarker {
+    version: u32,
+    /// SHA-256 of the empty snapshot this init attempt wrote.
+    manifest_sha256: [u8; 32],
+}
+
+fn init_marker_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join(INIT_MARKER_FILE)
+}
+
+fn clear_init_marker(vault_dir: &Path) {
+    let marker = init_marker_path(vault_dir);
+    if marker.exists() {
+        let _ = crate::fsutil::remove_file_if_exists(&marker);
+    }
+}
+
+fn read_init_marker(path: &Path) -> Result<Option<InitMarker>> {
+    let Some(json) = crate::fsutil::read_to_string_bounded(path, MAX_INIT_MARKER_LEN)? else {
+        return Ok(None);
+    };
+    let marker: InitMarker = serde_json::from_str(&json).map_err(|_| Error::InvalidVault)?;
+    if marker.version != INIT_MARKER_VERSION {
+        return Err(Error::UnsupportedVersion(marker.version));
+    }
+    Ok(Some(marker))
+}
+
+/// Whether `d/` contains only a manifest (and crash-left atomic temp files),
+/// with no index log, staged journal state, shard directories, or blobs.
+///
+/// Used to ensure a stale init marker can never justify overwriting data that
+/// was added after the config commit and then lost.
+fn init_residue_is_clean(vault_dir: &Path) -> Result<bool> {
+    let data = vault_dir.join("d");
+    let entries = match fs::read_dir(&data) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".manifest.enc" {
+            continue;
+        }
+        // Atomic writes leave hidden `.<name>.tmp-<pid>-<nonce>` files behind
+        // on a real crash; those contain no committed state.
+        if name.starts_with('.') && name.contains(".tmp-") {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
 
 pub(crate) mod commit;
 pub(crate) mod file_ops;
@@ -400,20 +468,69 @@ impl Vault {
         if self.path.join("vault.recovery").is_file() {
             return Err(Error::VaultExists);
         }
-        // A config-less vault whose index still exists is not safe to
-        // overwrite: `init` would destroy the (possibly still recoverable)
-        // data, and the caller should recover or remove it explicitly.
-        if self.path.join("d").join(".manifest.enc").is_file() {
+
+        let marker_path = init_marker_path(&self.path);
+        let manifest_path = manifest::path(&self.path);
+        let marker = read_init_marker(&marker_path)?;
+        if let Some(marker) = marker {
+            // A previous `init` wrote its marker and snapshot but never
+            // committed the config. Resume only if the installed snapshot is
+            // exactly that init's snapshot and no other vault state exists.
+            if manifest_path.exists() {
+                if !manifest_path.is_file() {
+                    return Err(Error::InvalidVault);
+                }
+                let digest = manifest::snapshot_file_digest(&manifest_path)?;
+                if digest != Some(marker.manifest_sha256) {
+                    return Err(Error::VaultExists);
+                }
+            }
+            if !init_residue_is_clean(&self.path)? {
+                return Err(Error::VaultExists);
+            }
+            // Clear the old snapshot before installing the new marker so a
+            // crash during retry cannot pair the new marker with the old
+            // snapshot's different digest.
+            crate::fsutil::remove_file_if_exists(&manifest_path)?;
+            crate::fsutil::remove_file_if_exists(&marker_path)?;
+        } else if manifest_path.exists() {
+            // A config-less vault whose index still exists is not safe to
+            // overwrite: `init` would destroy the (possibly still recoverable)
+            // data, and the caller should recover or remove it explicitly.
             return Err(Error::VaultExists);
         }
 
-        let config = self.keystore.init(password, options.kdf)?;
-        // Write the index before the config. A crash in between leaves no
-        // config, so `init` can be retried safely; the reverse order would
-        // leave an initialized-looking vault whose index is missing.
-        manifest::init(&self.path, self.keystore.master_key()?, options.padding)?;
-        self.write_config(&config)?;
-        Ok(())
+        let result = (|| -> Result<()> {
+            let config = self.keystore.init(password, options.kdf)?;
+            let config_json = encode_config(&config)?;
+            let manifest_blob = manifest::encode(
+                &ManifestMap::new(),
+                self.keystore.master_key()?,
+                1,
+                options.padding,
+            )?;
+            let marker = InitMarker {
+                version: INIT_MARKER_VERSION,
+                manifest_sha256: index_log::digest(&manifest_blob),
+            };
+            let marker_json = serde_json::to_string(&marker).map_err(|_| Error::InvalidVault)?;
+
+            // Write the marker, then snapshot, then config (the commit point).
+            // If the process dies before the config, the marker identifies the
+            // snapshot as init residue so a retry can finish safely. The
+            // reverse order would leave an initialized-looking vault whose
+            // index is missing.
+            crate::fsutil::atomic_write(&marker_path, marker_json.as_bytes())?;
+            index_log::remove_all(&self.path)?;
+            crate::fsutil::atomic_write(&manifest_path, &manifest_blob)?;
+            crate::fsutil::atomic_write(&self.config_path(), config_json.as_bytes())?;
+            crate::fsutil::remove_file_if_exists(&marker_path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.keystore.lock();
+        }
+        result
     }
 
     /// Returns the vault's authenticated size-padding policy.
@@ -637,6 +754,9 @@ impl Vault {
         if self.has_pending() {
             self.recover_pending_locked(&master)?;
         }
+        // Clean up a stale init marker left by a crash after the config
+        // commit; the authenticated config proves init completed.
+        clear_init_marker(&self.path);
         self.keystore.adopt(master)
     }
 
@@ -665,6 +785,7 @@ impl Vault {
         if self.has_pending() {
             self.recover_pending_locked(&master)?;
         }
+        clear_init_marker(&self.path);
         self.keystore.adopt(master)
     }
 
@@ -1467,6 +1588,7 @@ impl Vault {
         // parameters to inherit; fall back to the library defaults.
         let config = VaultConfig::new(&master, new_password, KdfParams::new())?;
         self.write_config(&config)?;
+        clear_init_marker(&self.path);
         // The vault is recovered even if the kit cannot be deleted; keep it
         // usable and report the cleanup failure so the caller knows the code
         // is still valid.
@@ -2328,6 +2450,8 @@ fn new_entry_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil;
+    use crate::padding::Padding;
 
     #[test]
     fn relative_entry_names_use_forward_slashes() {
@@ -2471,6 +2595,140 @@ mod tests {
 
         let err = vault.keyslots().unwrap_err();
         assert!(matches!(err, Error::InvalidVault));
+    }
+
+    #[test]
+    fn init_resumes_after_crash_before_config_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let master = Key::generate();
+        let snapshot = manifest::encode(&ManifestMap::new(), &master, 1, Padding::None).unwrap();
+        fsutil::create_private_dir(&vault_dir).unwrap();
+        fsutil::create_private_dir(&vault_dir.join("d")).unwrap();
+        let marker = InitMarker {
+            version: INIT_MARKER_VERSION,
+            manifest_sha256: index_log::digest(&snapshot),
+        };
+        fsutil::atomic_write(
+            &init_marker_path(&vault_dir),
+            serde_json::to_string(&marker).unwrap().as_bytes(),
+        )
+        .unwrap();
+        fsutil::atomic_write(&manifest::path(&vault_dir), &snapshot).unwrap();
+        // Simulate a crash during the snapshot atomic write as well.
+        fsutil::atomic_write(
+            &vault_dir.join("d").join(".manifest.enc.tmp-1-deadbeef"),
+            b"partial",
+        )
+        .unwrap();
+
+        let mut vault = Vault::new(vault_dir.clone());
+        vault.init("new password").unwrap();
+        assert!(vault.is_unlocked());
+        assert!(vault.list().unwrap().is_empty());
+        assert!(!init_marker_path(&vault_dir).exists());
+        assert!(vault_dir.join("vault.config").is_file());
+        vault.lock();
+
+        let mut reopened = Vault::new(vault_dir);
+        reopened.unlock("new password").unwrap();
+        assert!(reopened.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn init_resumes_after_crash_before_snapshot_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        fsutil::create_private_dir(&vault_dir).unwrap();
+        fsutil::create_private_dir(&vault_dir.join("d")).unwrap();
+        let marker = InitMarker {
+            version: INIT_MARKER_VERSION,
+            manifest_sha256: [7u8; 32],
+        };
+        fsutil::atomic_write(
+            &init_marker_path(&vault_dir),
+            serde_json::to_string(&marker).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let mut vault = Vault::new(vault_dir.clone());
+        vault.init("password").unwrap();
+        assert!(vault.is_unlocked());
+        assert!(vault.list().unwrap().is_empty());
+        assert!(!init_marker_path(&vault_dir).exists());
+    }
+
+    #[test]
+    fn init_refuses_mismatched_marker_residue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let master = Key::generate();
+        let snapshot = manifest::encode(&ManifestMap::new(), &master, 1, Padding::None).unwrap();
+        fsutil::create_private_dir(&vault_dir).unwrap();
+        fsutil::create_private_dir(&vault_dir.join("d")).unwrap();
+        let marker = InitMarker {
+            version: INIT_MARKER_VERSION,
+            manifest_sha256: index_log::digest(b"a different snapshot"),
+        };
+        fsutil::atomic_write(
+            &init_marker_path(&vault_dir),
+            serde_json::to_string(&marker).unwrap().as_bytes(),
+        )
+        .unwrap();
+        fsutil::atomic_write(&manifest::path(&vault_dir), &snapshot).unwrap();
+
+        let mut vault = Vault::new(vault_dir.clone());
+        assert!(matches!(vault.init("new"), Err(Error::VaultExists)));
+        assert_eq!(fs::read(manifest::path(&vault_dir)).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn stale_init_marker_cannot_clobber_config_less_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(tmp.path().join("vault"));
+        vault.init("original").unwrap();
+        let source = tmp.path().join("secret.txt");
+        fs::write(&source, b"data").unwrap();
+        vault.add(&source, Some("secret.txt")).unwrap();
+        let snapshot = fs::read(manifest::path(vault.path())).unwrap();
+        let marker = InitMarker {
+            version: INIT_MARKER_VERSION,
+            manifest_sha256: index_log::digest(&snapshot),
+        };
+        fsutil::atomic_write(
+            &init_marker_path(vault.path()),
+            serde_json::to_string(&marker).unwrap().as_bytes(),
+        )
+        .unwrap();
+        vault.lock();
+        fs::remove_file(vault.path().join("vault.config")).unwrap();
+        let log = vault.path().join("d").join(".index.log");
+        assert!(log.is_file());
+
+        let mut retry = Vault::new(vault.path().to_path_buf());
+        assert!(matches!(retry.init("new"), Err(Error::VaultExists)));
+        assert_eq!(fs::read(manifest::path(vault.path())).unwrap(), snapshot);
+        assert!(log.is_file());
+    }
+
+    #[test]
+    fn failed_init_locks_keystore_and_can_be_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        // A directory where the index log would be makes `index_log::remove_all`
+        // fail after `keystore.init` has installed a master key in memory.
+        fs::create_dir_all(vault_dir.join("d").join(".index.log")).unwrap();
+        let mut vault = Vault::new(vault_dir.clone());
+        assert!(vault.init("password").is_err());
+        assert!(!vault.is_unlocked());
+        assert!(!vault.exists());
+        assert!(init_marker_path(&vault_dir).is_file());
+
+        fs::remove_dir(vault_dir.join("d").join(".index.log")).unwrap();
+        vault.init("password").unwrap();
+        assert!(vault.is_unlocked());
+        assert!(vault.list().unwrap().is_empty());
+        assert!(!init_marker_path(&vault_dir).exists());
     }
 
     #[test]

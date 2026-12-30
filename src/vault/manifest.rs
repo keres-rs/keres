@@ -241,11 +241,20 @@ pub(crate) fn current_version(vault_dir: &Path, master: &Key) -> Result<(u64, u6
     Ok((snapshot.generation, records))
 }
 
-/// Writes the initial empty snapshot for a brand-new vault.
+/// Returns the bounded SHA-256 digest of a snapshot file without
+/// authenticating it.
 ///
-/// The caller must have verified that no usable vault exists (no config and no
-/// recovery kit). Any stale index log is discarded: it would have been
-/// encrypted under a master key that no longer exists.
+/// Used only to recognize an interrupted `init`'s newly-created snapshot;
+/// callers must not treat this digest as authenticity.
+pub(crate) fn snapshot_file_digest(path: &Path) -> Result<Option<[u8; HASH_LEN]>> {
+    let Some(bytes) = fsutil::read_bounded(path, MAX_MANIFEST_LEN)? else {
+        return Ok(None);
+    };
+    Ok(Some(index_log::digest(&bytes)))
+}
+
+/// Writes the initial empty snapshot for manifest unit tests.
+#[cfg(test)]
 pub(crate) fn init(vault_dir: &Path, master: &Key, padding: Padding) -> Result<()> {
     padding.validate()?;
     index_log::remove_all(vault_dir)?;
@@ -255,7 +264,8 @@ pub(crate) fn init(vault_dir: &Path, master: &Key, padding: Padding) -> Result<(
 
 /// Reads and decodes the snapshot, returning its hash for log binding.
 ///
-/// A missing snapshot is an error; [`init`] is the only way to create one.
+/// A missing snapshot is an error; vault initialization is the only way to
+/// create one.
 fn load_snapshot(vault_dir: &Path, master: &Key) -> Result<(Snapshot, [u8; HASH_LEN])> {
     let path = path(vault_dir);
     let file = match std::fs::File::open(&path) {

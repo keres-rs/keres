@@ -18,6 +18,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Bound metadata reads for `vault.config`, recovery kits, and both recovery
   journals to fixed size limits before allocation.
 
+### Fixed
+
+- `Vault::init` writes a bounded `vault.init` marker naming its empty snapshot
+  before installing the snapshot and commits `vault.config` last. A crash
+  before the config commit can now be retried instead of failing with
+  `VaultExists`, while an unrelated config-less index, index log, blobs, or
+  recovery kit is still never overwritten. A failed initialization also locks
+  the in-memory keystore so an unpersisted master key does not linger.
+
 ## [0.9.1] - 2026-12-26
 
 ### Added

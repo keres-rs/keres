@@ -63,6 +63,10 @@ fn crash_recipient_key() -> RecipientKey {
 
 /// Builds the pre-crash vault for `op` inside `root`.
 fn setup(op: &str, root: &Path) {
+    if op == "init" {
+        // `init` starts from an empty directory rather than an existing vault.
+        return;
+    }
     if op == "migrate" {
         keres::fault_injection::seed_legacy_vault(
             &root.join("vault"),
@@ -122,6 +126,10 @@ fn setup(op: &str, root: &Path) {
 fn run_op(vault_path: &Path, op: &str) {
     let root = vault_path.parent().unwrap();
     let mut vault = Vault::new(vault_path.to_path_buf());
+    if op == "init" {
+        vault.init_with_options(PASSWORD, fast_options()).unwrap();
+        return;
+    }
     vault.unlock(PASSWORD).unwrap();
 
     match op {
@@ -241,7 +249,10 @@ fn copy_tree(src: &Path, dst: &Path) {
 }
 
 fn fresh_vault_copy(template: &Path, root: &Path) {
-    copy_tree(&template.join("vault"), &root.join("vault"));
+    let source = template.join("vault");
+    if source.exists() {
+        copy_tree(&source, &root.join("vault"));
+    }
 }
 
 fn read_entry(vault: &Vault, name: &str) -> Option<Vec<u8>> {
@@ -255,6 +266,31 @@ fn read_entry(vault: &Vault, name: &str) -> Option<Vec<u8>> {
 
 /// Reopens the vault after the simulated crash and checks its invariants.
 fn verify_after_crash(vault_path: &Path, op: &str) {
+    if op == "init" {
+        let mut vault = Vault::new(vault_path.to_path_buf());
+        if vault.exists() {
+            // A crash after the config commit leaves a usable vault.
+            vault
+                .unlock(PASSWORD)
+                .unwrap_or_else(|e| panic!("unlock failed after crash during init: {e}"));
+        } else {
+            // A crash before the commit must leave an init that can be
+            // retried without manual cleanup.
+            vault
+                .init_with_options(PASSWORD, fast_options())
+                .unwrap_or_else(|e| panic!("init retry failed after crash: {e}"));
+        }
+        assert!(
+            !vault_path.join("vault.init").exists(),
+            "init marker left behind after retry"
+        );
+        let report = vault.verify(PASSWORD).unwrap();
+        assert!(report.missing.is_empty());
+        assert!(report.corrupted.is_empty());
+        assert!(vault.list().unwrap().is_empty());
+        return;
+    }
+
     let (mut vault, password) = match op {
         // A crash before the cut-over leaves the legacy manifest in place.
         // Finishing the upgrade is the documented recovery path, and the
@@ -526,4 +562,9 @@ fn recipient_removal_is_crash_safe_at_every_checkpoint() {
 #[test]
 fn migration_is_crash_safe_at_every_checkpoint() {
     crash_matrix("migrate");
+}
+
+#[test]
+fn init_is_crash_safe_at_every_checkpoint() {
+    crash_matrix("init");
 }
