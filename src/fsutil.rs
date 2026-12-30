@@ -1,7 +1,7 @@
 //! Filesystem helpers: atomic writes, durability and permission hardening.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -77,6 +77,34 @@ pub(crate) fn restore_metadata(
         filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time))?;
     }
     Ok(())
+}
+
+/// Reads a UTF-8 text file, refusing anything longer than `max_len` bytes.
+///
+/// Returns `Ok(None)` when the file does not exist. The size is enforced while
+/// reading, so a hostile file cannot force an unbounded allocation.
+pub(crate) fn read_to_string_bounded(path: &Path, max_len: u64) -> Result<Option<String>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if file
+        .metadata()
+        .map(|meta| meta.is_file() && meta.len() > max_len)
+        .unwrap_or(false)
+    {
+        return Err(Error::InvalidVault);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_len {
+        return Err(Error::InvalidVault);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Error::InvalidVault)
 }
 
 /// Creates a new file that only the owner can read or write.
@@ -216,6 +244,31 @@ pub(crate) fn remove_file_if_exists(path: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_read_enforces_limit_and_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        assert_eq!(read_to_string_bounded(&path, 8).unwrap(), None);
+
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(
+            read_to_string_bounded(&path, 8).unwrap().as_deref(),
+            Some("short")
+        );
+
+        std::fs::write(&path, b"too long").unwrap();
+        assert!(matches!(
+            read_to_string_bounded(&path, 4),
+            Err(Error::InvalidVault)
+        ));
+
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            read_to_string_bounded(&path, 4),
+            Err(Error::InvalidVault)
+        ));
+    }
 
     #[test]
     fn private_file_refuses_existing_path() {

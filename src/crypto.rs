@@ -26,7 +26,7 @@ use aes_gcm::{
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -253,6 +253,38 @@ pub(crate) fn derive_subkey(master: &Key, salt: &[u8], info: &[u8]) -> Key {
     Key(KeyStorage::Inline(okm))
 }
 
+/// Computes HMAC-SHA256 over `data` with `key`.
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut normalized = Zeroizing::new([0u8; BLOCK]);
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        normalized[..digest.len()].copy_from_slice(&digest);
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_pad = Zeroizing::new([0u8; BLOCK]);
+    let mut outer_pad = Zeroizing::new([0u8; BLOCK]);
+    for i in 0..BLOCK {
+        inner_pad[i] = normalized[i] ^ 0x36;
+        outer_pad[i] = normalized[i] ^ 0x5c;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&inner_pad[..]);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&outer_pad[..]);
+    outer.update(inner_hash);
+    let digest = outer.finalize();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&digest);
+    tag
+}
+
 /// Constant-time equality comparison.
 ///
 /// Unlike `==`, the runtime does not depend on where the first differing byte
@@ -327,6 +359,17 @@ mod tests {
         assert!(secure_compare(b"abc", b"abc"));
         assert!(!secure_compare(b"abc", b"abd"));
         assert!(!secure_compare(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_case_2() {
+        let tag = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let expected: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(tag, expected);
     }
 
     #[test]

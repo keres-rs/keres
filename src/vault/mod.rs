@@ -39,7 +39,7 @@ use crate::sanitize;
 
 /// Upper bound on accepted `vault.config` JSON, guarding against a hostile
 /// on-disk file forcing a huge allocation. Real configs are a few KiB.
-const MAX_CONFIG_LEN: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_LEN: u64 = 1024 * 1024;
 
 pub(crate) mod commit;
 pub(crate) mod file_ops;
@@ -619,16 +619,25 @@ impl Vault {
             return Err(Error::VaultNotFound);
         }
         // A pending rotation or compaction is finished under the exclusive
-        // lock before the config or index is read.
+        // lock after the password has been authenticated against the config.
         let _lock = self.lock_shared()?;
         self.unlock_inner(password)
     }
 
     /// Unlocks without acquiring the advisory lock. Callers that already hold
-    /// a vault lock must use this to avoid a self-conflict.
+    /// a vault lock must use this to avoid a self-conflict. A pending journal
+    /// requires the exclusive lock, which [`Vault::lock_shared`] acquires when
+    /// either journal file exists.
     fn unlock_inner(&mut self, password: &str) -> Result<()> {
+        if self.keystore.is_unlocked() {
+            return Err(Error::VaultUnlocked);
+        }
         let config = self.load_config()?;
-        self.keystore.unlock(password, &config)
+        let master = config.unwrap_master_key(password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
+        self.keystore.adopt(master)
     }
 
     /// Unlocks the vault with an X25519 recipient private key.
@@ -653,6 +662,9 @@ impl Vault {
         }
         let config = self.load_config()?;
         let master = config.unwrap_master_key_with_recipient(key)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         self.keystore.adopt(master)
     }
 
@@ -665,24 +677,52 @@ impl Vault {
         Ok(self.keystore.master_key()?.clone())
     }
 
+    /// Whether a journaled rotation or compaction still needs finishing.
+    fn has_pending(&self) -> bool {
+        rotation::pending(&self.path) || index_log::compaction_pending(&self.path)
+    }
+
+    /// Finishes a pending rotation or compaction with an authenticated master
+    /// key. The caller must hold the exclusive vault lock.
+    fn recover_pending_locked(&self, master: &Key) -> Result<()> {
+        if rotation::pending(&self.path) {
+            rotation::recover(&self.path, master)?;
+        }
+        if index_log::compaction_pending(&self.path) {
+            index_log::recover(&self.path, master)?;
+        }
+        Ok(())
+    }
+
     /// Takes the exclusive vault lock, finishing any interrupted journaled
-    /// operation (rotation or index compaction) first.
+    /// operation when the master key is already available.
     fn lock_exclusive(&self) -> Result<VaultLock> {
         let lock = VaultLock::exclusive(&self.path)?;
-        rotation::recover(&self.path)?;
-        index_log::recover(&self.path)?;
+        if self.has_pending() {
+            if self.keystore.is_unlocked() {
+                let master = self.keystore.master_key()?.clone();
+                self.recover_pending_locked(&master)?;
+            }
+        } else {
+            rotation::cleanup_orphans(&self.path);
+            index_log::cleanup_orphans(&self.path);
+        }
         Ok(lock)
     }
 
     /// Takes at least a shared vault lock.
     ///
     /// A pending rotation or compaction needs exclusive access to finish, so
-    /// it is recovered under the exclusive lock before returning.
+    /// it is re-checked under the shared lock and upgraded. Callers that are
+    /// not unlocked yet must authenticate first and then finish the journal
+    /// with [`Vault::recover_pending_locked`].
     fn lock_shared(&self) -> Result<VaultLock> {
-        if rotation::pending(&self.path) || index_log::compaction_pending(&self.path) {
+        let lock = VaultLock::shared(&self.path)?;
+        if self.has_pending() {
+            drop(lock);
             return self.lock_exclusive();
         }
-        VaultLock::shared(&self.path)
+        Ok(lock)
     }
 
     /// Adds a file or directory tree to the vault.
@@ -1205,7 +1245,7 @@ impl Vault {
         let kdf = config.kdf_params();
         let new_master = Key::generate();
         let new_config = VaultConfig::new(&new_master, new_password, kdf)?;
-        let report = rotation::run(
+        let result = rotation::run(
             &self.path,
             &old_master,
             &new_master,
@@ -1213,10 +1253,9 @@ impl Vault {
             discarded,
             discarded_recipients,
             &removed,
-        )?;
-
+        );
         self.keystore.lock();
-        Ok(report)
+        result
     }
 
     /// Lists top-level entries. Children of directories are addressed by
@@ -1341,6 +1380,9 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let master = config.unwrap_master_key(password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         migrate::run(&self.path, &master, _lock)
     }
 
@@ -1369,6 +1411,9 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let master = config.unwrap_master_key(password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         recovery::create(&self.path, &master)
     }
 
@@ -1402,6 +1447,9 @@ impl Vault {
         }
         let _lock = self.lock_exclusive()?;
         let master = recovery::unlock(&self.path, recovery_code)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
 
         // Refuse to overwrite the config with a key that cannot read this
         // vault's index (for example a recovery file copied from another
@@ -1502,6 +1550,9 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let master = config.unwrap_master_key(existing_password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         let (new_config, info) = config.add_recipient(&master, existing_password, public, label)?;
         self.write_config(&new_config)?;
         Ok(info)
@@ -1525,7 +1576,10 @@ impl Vault {
         }
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
-        config.unwrap_master_key(password)?;
+        let master = config.unwrap_master_key(password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         let target = config
             .recipient_index(recipient_id)
             .ok_or_else(|| Error::Operation(format!("no recipient with id {recipient_id:?}")))?;
@@ -1563,6 +1617,9 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let (master, _) = config.unlock(existing_password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         let (new_config, info) = config.add_slot(&master, existing_password, new_password)?;
         self.write_config(&new_config)?;
         Ok(info)
@@ -1585,7 +1642,10 @@ impl Vault {
         }
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
-        let (_, authorizing) = config.unlock(password)?;
+        let (master, authorizing) = config.unlock(password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         let target = config
             .slot_index(slot_id)
             .ok_or_else(|| Error::Operation(format!("no keyslot with id {slot_id:?}")))?;
@@ -1618,6 +1678,9 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let (master, index) = config.unlock(old_password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&master)?;
+        }
         let new_config = config.rewrap_slot(index, &master, new_password)?;
         self.write_config(&new_config)?;
         Ok(())
@@ -1653,13 +1716,16 @@ impl Vault {
         let _lock = self.lock_exclusive()?;
         let config = self.load_config()?;
         let (old_master, _) = config.unlock(old_password)?;
+        if self.has_pending() {
+            self.recover_pending_locked(&old_master)?;
+        }
         let discarded_keyslots = config.slot_ids().len().saturating_sub(1);
         let discarded_recipients = config.recipient_count();
         let kdf = config.kdf_params();
 
         let new_master = Key::generate();
         let new_config = VaultConfig::new(&new_master, new_password, kdf)?;
-        let report = rotation::run(
+        let result = rotation::run(
             &self.path,
             &old_master,
             &new_master,
@@ -1667,11 +1733,11 @@ impl Vault {
             discarded_keyslots,
             discarded_recipients,
             &std::collections::HashSet::new(),
-        )?;
-
-        // The in-memory key is stale by construction.
+        );
+        // The in-memory key is stale by construction, even if rotation failed
+        // after switching the config to the new master.
         self.keystore.lock();
-        Ok(report)
+        result
     }
 
     /// Applies a batch of mutations in a single commit.
@@ -1860,6 +1926,8 @@ impl Vault {
     fn verify_with_lock(&mut self, password: &str) -> Result<IntegrityReport> {
         let was_unlocked = self.is_unlocked();
         if !was_unlocked {
+            // `verify` takes at least a shared lock and upgrades to exclusive
+            // when a journal is pending, so recovery can run after auth.
             self.unlock_inner(password)?;
         }
         let result = self.verify_unlocked_inner();
@@ -2327,27 +2395,22 @@ mod tests {
         let src = tmp.path().join("a.txt");
         std::fs::write(&src, b"payload").unwrap();
         vault.add(&src, None).unwrap();
+        let master = vault.require_unlocked().unwrap();
 
         let data = vault.path().join("d");
         let snapshot = std::fs::read(data.join(".manifest.enc")).unwrap();
         let log = std::fs::read(data.join(".index.log")).unwrap();
         let mut generation = [0u8; 8];
         generation.copy_from_slice(&log[10..18]);
+        let generation = u64::from_le_bytes(generation);
 
         // Simulate a compaction that committed its journal but died before
         // promoting the staged pair.
         crate::fsutil::atomic_write(&data.join(".index.snapshot.next"), &snapshot).unwrap();
         crate::fsutil::atomic_write(&data.join(".index.log.next"), &log).unwrap();
-        let journal = serde_json::json!({
-            "version": 1,
-            "generation": u64::from_le_bytes(generation),
-            "snapshot_sha256": index_log::digest(&snapshot),
-        });
-        crate::fsutil::atomic_write(
-            &data.join(".index.compact"),
-            &serde_json::to_vec(&journal).unwrap(),
-        )
-        .unwrap();
+        let journal =
+            index_log::test_compact_journal(&master, generation, index_log::digest(&snapshot));
+        crate::fsutil::atomic_write(&data.join(".index.compact"), &journal).unwrap();
 
         // `list` only needs a shared lock, but it must finish the compaction.
         let names: Vec<_> = vault
@@ -2359,6 +2422,38 @@ mod tests {
         assert_eq!(names, vec!["a.txt"]);
         assert!(!data.join(".index.compact").exists());
         assert!(!data.join(".index.snapshot.next").exists());
+    }
+
+    #[test]
+    fn forged_compaction_journal_blocks_unlock_without_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(tmp.path().join("vault"));
+        vault
+            .init_with_options(
+                "pw",
+                VaultOptions::new().kdf(KdfParams {
+                    m_cost_kib: 8 * 1024,
+                    t_cost: 1,
+                    p_cost: 1,
+                }),
+            )
+            .unwrap();
+        let data = vault.path().join("d");
+        let snapshot = std::fs::read(data.join(".manifest.enc")).unwrap();
+        let staged_path = data.join(".index.snapshot.next");
+        crate::fsutil::atomic_write(&staged_path, b"staged").unwrap();
+        let journal =
+            index_log::test_compact_journal(&Key::generate(), 9, index_log::digest(&snapshot));
+        crate::fsutil::atomic_write(&data.join(".index.compact"), &journal).unwrap();
+        vault.lock();
+
+        let err = Vault::new(vault.path().to_path_buf())
+            .unlock("pw")
+            .unwrap_err();
+        assert!(matches!(err, Error::Authentication));
+        assert_eq!(std::fs::read(data.join(".manifest.enc")).unwrap(), snapshot);
+        assert_eq!(std::fs::read(&staged_path).unwrap(), b"staged");
+        assert!(data.join(".index.compact").is_file());
     }
 
     #[test]

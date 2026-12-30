@@ -33,8 +33,9 @@
 //! error, not a silent truncation.
 //!
 //! Compaction is journaled in `d/.index.compact`. The journal names the new
-//! snapshot hash; recovery promotes the staged snapshot and log, removes the
-//! old log, and deletes the journal. A crash before the journal exists leaves
+//! snapshot hash and carries an HMAC-SHA256 tag under the master key; recovery
+//! verifies both before promoting the staged snapshot and log, removing the
+//! old log, and deleting the journal. A crash before the journal exists leaves
 //! orphaned staged files that the next recovery deletes.
 
 use std::fs::{self, File, OpenOptions};
@@ -64,6 +65,14 @@ const NEXT_LOG_FILE: &str = ".index.log.next";
 const NEXT_SNAPSHOT_FILE: &str = ".index.snapshot.next";
 /// Compaction journal.
 const COMPACT_FILE: &str = ".index.compact";
+/// Compaction journal schema version.
+const COMPACT_JOURNAL_VERSION: u32 = 2;
+/// Upper bound on accepted compaction journal JSON.
+const MAX_COMPACT_JOURNAL_LEN: u64 = 64 * 1024;
+/// Domain separation for the compaction journal MAC key.
+const COMPACT_MAC_SALT: &[u8] = b"keres-index-compact-journal-salt-v2";
+/// Domain separation for the compaction journal MAC payload.
+const COMPACT_MAC_INFO: &[u8] = b"keres-index-compact-journal-v2";
 
 const MAGIC: &[u8; 8] = b"KERESIDX";
 const VERSION: u16 = 1;
@@ -109,6 +118,44 @@ struct CompactJournal {
     version: u32,
     generation: u64,
     snapshot_sha256: [u8; HASH_LEN],
+    mac: [u8; HASH_LEN],
+}
+
+#[derive(Serialize)]
+struct CompactMacInput {
+    version: u32,
+    generation: u64,
+    snapshot_sha256: [u8; HASH_LEN],
+}
+
+fn compact_journal_mac(
+    master: &Key,
+    generation: u64,
+    snapshot_sha256: &[u8; HASH_LEN],
+) -> [u8; HASH_LEN] {
+    let payload = serde_json::to_vec(&CompactMacInput {
+        version: COMPACT_JOURNAL_VERSION,
+        generation,
+        snapshot_sha256: *snapshot_sha256,
+    })
+    .expect("serializing fixed fields cannot fail");
+    let key = crypto::derive_subkey(master, COMPACT_MAC_SALT, COMPACT_MAC_INFO);
+    crypto::hmac_sha256(key.expose(), &payload)
+}
+
+#[cfg(test)]
+pub(crate) fn test_compact_journal(
+    master: &Key,
+    generation: u64,
+    snapshot_sha256: [u8; HASH_LEN],
+) -> Vec<u8> {
+    let journal = CompactJournal {
+        version: COMPACT_JOURNAL_VERSION,
+        generation,
+        snapshot_sha256,
+        mac: compact_journal_mac(master, generation, &snapshot_sha256),
+    };
+    serde_json::to_vec(&journal).unwrap()
 }
 
 /// Authenticated log header.
@@ -459,7 +506,12 @@ pub(crate) fn flush_pending(vault_dir: &Path) -> Result<()> {
 /// `snapshot` must be the encoded `.manifest.enc` container for `files`.
 /// Callers are expected to run this under the exclusive vault lock and to
 /// resolve any previous compaction with [`recover`] first.
-pub(crate) fn compact(vault_dir: &Path, snapshot: &[u8], generation: u64) -> Result<()> {
+pub(crate) fn compact(
+    vault_dir: &Path,
+    master: &Key,
+    snapshot: &[u8],
+    generation: u64,
+) -> Result<()> {
     // The old log is about to be removed. Make any record that a writer is
     // still waiting on durable first; its data is also in `snapshot`, but the
     // writer must not return before one of the two is on disk.
@@ -472,11 +524,17 @@ pub(crate) fn compact(vault_dir: &Path, snapshot: &[u8], generation: u64) -> Res
     fsutil::atomic_write(&next_log_path(vault_dir), &header.bytes)?;
 
     let journal = CompactJournal {
-        version: 1,
+        version: COMPACT_JOURNAL_VERSION,
         generation,
         snapshot_sha256,
+        mac: compact_journal_mac(master, generation, &snapshot_sha256),
     };
     let json = serde_json::to_vec(&journal).map_err(|_| Error::InvalidVault)?;
+    if json.len() as u64 > MAX_COMPACT_JOURNAL_LEN {
+        return Err(Error::Operation(
+            "compaction journal exceeds the size limit".into(),
+        ));
+    }
 
     // Commit point: from here the snapshot/log pair is authoritative.
     fsutil::atomic_write(&compact_path(vault_dir), &json)?;
@@ -496,31 +554,48 @@ pub(crate) fn compact(vault_dir: &Path, snapshot: &[u8], generation: u64) -> Res
     Ok(())
 }
 
+/// Drops staged compaction files when no compaction journal exists.
+///
+/// Safe to call before authentication: only staging files are removed.
+pub(crate) fn cleanup_orphans(vault_dir: &Path) {
+    if !compaction_pending(vault_dir) {
+        let _ = fs::remove_file(next_log_path(vault_dir));
+        let _ = fs::remove_file(next_snapshot_path(vault_dir));
+    }
+}
+
 /// Completes or discards a compaction interrupted by a crash.
 ///
-/// Safe to call with no journal. Callers must hold the exclusive vault lock.
-pub(crate) fn recover(vault_dir: &Path) -> Result<()> {
+/// Callers must hold the exclusive vault lock and supply the master key that
+/// authenticates the current config. Without a valid journal MAC no staged
+/// file is promoted and no state is deleted.
+pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
     let marker = compact_path(vault_dir);
-    let json = match fs::read_to_string(&marker) {
-        Ok(json) => json,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let json = match fsutil::read_to_string_bounded(&marker, MAX_COMPACT_JOURNAL_LEN)? {
+        Some(json) => json,
+        None => {
             // No committed compaction: staged files are orphans.
             let _ = fs::remove_file(next_log_path(vault_dir));
             let _ = fs::remove_file(next_snapshot_path(vault_dir));
             return Ok(());
         }
-        Err(e) => return Err(e.into()),
     };
 
     let journal: CompactJournal = serde_json::from_str(&json).map_err(|_| Error::InvalidVault)?;
-    if journal.version != 1 {
+    if journal.version != COMPACT_JOURNAL_VERSION {
         return Err(Error::UnsupportedVersion(journal.version));
+    }
+    let expected_mac = compact_journal_mac(master, journal.generation, &journal.snapshot_sha256);
+    if !crypto::secure_compare(&expected_mac, &journal.mac) {
+        return Err(Error::Authentication);
     }
 
     let canonical = manifest::path(vault_dir);
     let next_snapshot = next_snapshot_path(vault_dir);
-    let canonical_matches = file_sha256(&canonical).as_ref() == Some(&journal.snapshot_sha256);
-    let next_matches = file_sha256(&next_snapshot).as_ref() == Some(&journal.snapshot_sha256);
+    let canonical_matches =
+        manifest::authentic_snapshot_hash(&canonical, master) == Some(journal.snapshot_sha256);
+    let next_matches =
+        manifest::authentic_snapshot_hash(&next_snapshot, master) == Some(journal.snapshot_sha256);
 
     if next_matches && !canonical_matches {
         fs::rename(&next_snapshot, &canonical)?;
@@ -605,13 +680,6 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; HASH_LEN] {
     hasher.finalize().into()
 }
 
-fn file_sha256(path: &Path) -> Option<[u8; HASH_LEN]> {
-    let mut file = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).ok()?;
-    Some(hasher.finalize().into())
-}
-
 /// Whether `path` holds a log header naming the journal's snapshot/generation.
 fn log_matches(path: &Path, journal: &CompactJournal) -> bool {
     let mut bytes = vec![0u8; HEADER_LEN];
@@ -649,12 +717,17 @@ fn compact_path(vault_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::padding::Padding;
     use crate::vault::manifest;
 
     fn temp_vault() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("d")).unwrap();
         tmp
+    }
+
+    fn encoded_snapshot(master: &Key, generation: u64) -> Vec<u8> {
+        manifest::encode(&ManifestMap::new(), master, generation, Padding::None).unwrap()
     }
 
     fn entry(name: &str) -> EntryMetadata {
@@ -855,8 +928,8 @@ mod tests {
         let info = append(dir, &master, &hash, 4, None, &[put("a")]).unwrap().0;
         append(dir, &master, &hash, 4, Some(&info), &[put("b")]).unwrap();
 
-        let new_snapshot = b"new-snapshot";
-        compact(dir, new_snapshot, 5).unwrap();
+        let new_snapshot = encoded_snapshot(&master, 5);
+        compact(dir, &master, &new_snapshot, 5).unwrap();
 
         assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), new_snapshot);
         assert_eq!(
@@ -865,7 +938,7 @@ mod tests {
         );
         assert!(!compaction_pending(dir));
 
-        let (files, info) = replay_all(dir, &master, new_snapshot, 5).unwrap();
+        let (files, info) = replay_all(dir, &master, &new_snapshot, 5).unwrap();
         let info = info.unwrap();
         assert_eq!(info.generation, 5);
         assert_eq!(info.next_index, 0);
@@ -877,30 +950,32 @@ mod tests {
         let tmp = temp_vault();
         let dir = tmp.path();
         let master = Key::generate();
-        let old_snapshot = b"old-snapshot";
-        fsutil::atomic_write(&manifest::path(dir), old_snapshot).unwrap();
-        let hash = digest(old_snapshot);
+        let old_snapshot = encoded_snapshot(&master, 1);
+        fsutil::atomic_write(&manifest::path(dir), &old_snapshot).unwrap();
+        let hash = digest(&old_snapshot);
         append(dir, &master, &hash, 1, None, &[put("a")]).unwrap();
 
         // Stage exactly what `compact` writes before its recovery steps run.
-        let new_snapshot = b"new-snapshot";
-        fsutil::atomic_write(&next_snapshot_path(dir), new_snapshot).unwrap();
-        let header = Header::new(2, digest(new_snapshot));
+        let new_snapshot = encoded_snapshot(&master, 2);
+        fsutil::atomic_write(&next_snapshot_path(dir), &new_snapshot).unwrap();
+        let new_hash = digest(&new_snapshot);
+        let header = Header::new(2, new_hash);
         fsutil::atomic_write(&next_log_path(dir), &header.bytes).unwrap();
         let journal = serde_json::to_vec(&CompactJournal {
-            version: 1,
+            version: COMPACT_JOURNAL_VERSION,
             generation: 2,
-            snapshot_sha256: digest(new_snapshot),
+            snapshot_sha256: new_hash,
+            mac: compact_journal_mac(&master, 2, &new_hash),
         })
         .unwrap();
         fsutil::atomic_write(&compact_path(dir), &journal).unwrap();
 
         assert!(compaction_pending(dir));
-        recover(dir).unwrap();
+        recover(dir, &master).unwrap();
 
         assert!(!compaction_pending(dir));
         assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), new_snapshot);
-        let (files, info) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (files, info) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.is_empty());
         assert_eq!(info.unwrap().generation, 2);
     }
@@ -909,12 +984,13 @@ mod tests {
     fn uncommitted_compaction_files_are_discarded() {
         let tmp = temp_vault();
         let dir = tmp.path();
+        let master = Key::generate();
         let snapshot = b"canonical";
         fsutil::atomic_write(&manifest::path(dir), snapshot).unwrap();
         fsutil::atomic_write(&next_snapshot_path(dir), b"staged").unwrap();
         fsutil::atomic_write(&next_log_path(dir), &[0u8; HEADER_LEN]).unwrap();
 
-        recover(dir).unwrap();
+        recover(dir, &master).unwrap();
 
         assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), snapshot);
         assert!(!next_snapshot_path(dir).exists());
@@ -923,15 +999,17 @@ mod tests {
 
     /// Stages a compaction journal plus its files, leaving the crash point to
     /// the caller.
-    fn stage_compaction(dir: &Path, old_snapshot: &[u8], new_snapshot: &[u8]) {
+    fn stage_compaction(dir: &Path, master: &Key, old_snapshot: &[u8], new_snapshot: &[u8]) {
         fsutil::atomic_write(&manifest::path(dir), old_snapshot).unwrap();
-        let header = Header::new(2, digest(new_snapshot));
+        let new_hash = digest(new_snapshot);
+        let header = Header::new(2, new_hash);
         fsutil::atomic_write(&next_snapshot_path(dir), new_snapshot).unwrap();
         fsutil::atomic_write(&next_log_path(dir), &header.bytes).unwrap();
         let journal = serde_json::to_vec(&CompactJournal {
-            version: 1,
+            version: COMPACT_JOURNAL_VERSION,
             generation: 2,
-            snapshot_sha256: digest(new_snapshot),
+            snapshot_sha256: new_hash,
+            mac: compact_journal_mac(master, 2, &new_hash),
         })
         .unwrap();
         fsutil::atomic_write(&compact_path(dir), &journal).unwrap();
@@ -942,19 +1020,19 @@ mod tests {
         let tmp = temp_vault();
         let dir = tmp.path();
         let master = Key::generate();
-        let old_snapshot = b"old-snapshot";
-        let new_snapshot = b"new-snapshot";
-        stage_compaction(dir, old_snapshot, new_snapshot);
+        let old_snapshot = encoded_snapshot(&master, 1);
+        let new_snapshot = encoded_snapshot(&master, 2);
+        stage_compaction(dir, &master, &old_snapshot, &new_snapshot);
         // An old log with records is still the canonical log.
-        let old_hash = digest(old_snapshot);
+        let old_hash = digest(&old_snapshot);
         append(dir, &master, &old_hash, 1, None, &[put("a")]).unwrap();
         // Crash point: the snapshot was already promoted.
-        fsutil::atomic_write(&manifest::path(dir), new_snapshot).unwrap();
+        fsutil::atomic_write(&manifest::path(dir), &new_snapshot).unwrap();
 
-        recover(dir).unwrap();
+        recover(dir, &master).unwrap();
 
         assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), new_snapshot);
-        let (files, info) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (files, info) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.is_empty());
         assert_eq!(info.unwrap().next_index, 0);
         assert!(!compact_path(dir).exists());
@@ -965,26 +1043,26 @@ mod tests {
         let tmp = temp_vault();
         let dir = tmp.path();
         let master = Key::generate();
-        let old_snapshot = b"old-snapshot";
-        let new_snapshot = b"new-snapshot";
-        stage_compaction(dir, old_snapshot, new_snapshot);
+        let old_snapshot = encoded_snapshot(&master, 1);
+        let new_snapshot = encoded_snapshot(&master, 2);
+        stage_compaction(dir, &master, &old_snapshot, &new_snapshot);
         // Crash point: snapshot promoted and the old log removed; the staged
         // log has not been renamed yet.
-        fsutil::atomic_write(&manifest::path(dir), new_snapshot).unwrap();
+        fsutil::atomic_write(&manifest::path(dir), &new_snapshot).unwrap();
 
-        recover(dir).unwrap();
+        recover(dir, &master).unwrap();
 
         assert!(log_path(dir).is_file());
         assert!(!next_log_path(dir).exists());
         assert!(!compact_path(dir).exists());
-        let (_, info) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (_, info) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         let info = info.unwrap();
         assert_eq!(info.generation, 2);
 
         // The installed log accepts new records under the same generation.
-        let hash = digest(new_snapshot);
+        let hash = digest(&new_snapshot);
         append(dir, &master, &hash, 2, Some(&info), &[put("b")]).unwrap();
-        let (files, _) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (files, _) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.contains_key("b"));
     }
 
@@ -993,26 +1071,69 @@ mod tests {
         let tmp = temp_vault();
         let dir = tmp.path();
         let master = Key::generate();
-        let old_snapshot = b"old-snapshot";
-        let new_snapshot = b"new-snapshot";
-        stage_compaction(dir, old_snapshot, new_snapshot);
+        let old_snapshot = encoded_snapshot(&master, 1);
+        let new_snapshot = encoded_snapshot(&master, 2);
+        stage_compaction(dir, &master, &old_snapshot, &new_snapshot);
         // Crash point: everything is installed, only the journal remains.
-        fsutil::atomic_write(&manifest::path(dir), new_snapshot).unwrap();
+        fsutil::atomic_write(&manifest::path(dir), &new_snapshot).unwrap();
         fs::rename(next_log_path(dir), log_path(dir)).unwrap();
         fsutil::remove_file_if_exists(&next_snapshot_path(dir)).unwrap();
 
-        recover(dir).unwrap();
+        recover(dir, &master).unwrap();
 
         assert!(!compact_path(dir).exists());
         // The already-installed log is kept, so appends continue in place.
-        let (files, info) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (files, info) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.is_empty());
         let info = info.unwrap();
         assert_eq!(info.generation, 2);
-        let hash = digest(new_snapshot);
+        let hash = digest(&new_snapshot);
         append(dir, &master, &hash, 2, Some(&info), &[put("a")]).unwrap();
-        let (files, _) = replay_all(dir, &master, new_snapshot, 2).unwrap();
+        let (files, _) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.contains_key("a"));
+    }
+
+    #[test]
+    fn forged_compaction_journal_is_rejected_without_cleanup() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        let canonical = encoded_snapshot(&master, 1);
+        fsutil::atomic_write(&manifest::path(dir), &canonical).unwrap();
+        let staged = encoded_snapshot(&master, 2);
+        let staged_hash = digest(&staged);
+        fsutil::atomic_write(&next_snapshot_path(dir), &staged).unwrap();
+        let header = Header::new(2, staged_hash);
+        fsutil::atomic_write(&next_log_path(dir), &header.bytes).unwrap();
+        let journal = serde_json::to_vec(&CompactJournal {
+            version: COMPACT_JOURNAL_VERSION,
+            generation: 2,
+            snapshot_sha256: staged_hash,
+            mac: [0x42u8; HASH_LEN],
+        })
+        .unwrap();
+        fsutil::atomic_write(&compact_path(dir), &journal).unwrap();
+
+        assert!(matches!(recover(dir, &master), Err(Error::Authentication)));
+        assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), canonical);
+        assert!(next_snapshot_path(dir).is_file());
+        assert!(next_log_path(dir).is_file());
+        assert!(compact_path(dir).is_file());
+    }
+
+    #[test]
+    fn oversized_compaction_journal_is_rejected() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        let canonical = encoded_snapshot(&master, 1);
+        fsutil::atomic_write(&manifest::path(dir), &canonical).unwrap();
+        let marker = File::create(compact_path(dir)).unwrap();
+        marker.set_len(MAX_COMPACT_JOURNAL_LEN + 1).unwrap();
+
+        assert!(matches!(recover(dir, &master), Err(Error::InvalidVault)));
+        assert_eq!(std::fs::read(manifest::path(dir)).unwrap(), canonical);
+        assert!(compact_path(dir).is_file());
     }
 
     #[test]

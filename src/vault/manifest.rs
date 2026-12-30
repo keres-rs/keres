@@ -301,6 +301,22 @@ fn decode_snapshot(bytes: &[u8], master: &Key) -> Result<Snapshot> {
     }
 }
 
+/// Reads the snapshot at `path`, authenticates it under `master`, and returns
+/// its SHA-256 digest. Returns `None` if the file is missing, oversized, or
+/// cannot be authenticated.
+pub(crate) fn authentic_snapshot_hash(path: &Path, master: &Key) -> Option<[u8; HASH_LEN]> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_LEN + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MANIFEST_LEN {
+        return None;
+    }
+    decode_snapshot(&bytes, master).ok()?;
+    Some(index_log::digest(&bytes))
+}
+
 /// Loads a legacy manifest for the one-way upgrade path.
 ///
 /// Unlike [`load`], a missing manifest is an error: migration must never
@@ -454,7 +470,7 @@ fn save_with_limit(
     if policy_changed || schema_outdated || log.as_ref().is_some_and(|info| info.should_compact()) {
         let generation = generation.saturating_add(1);
         let blob = encode_with_limit(files, master, generation, padding, max_len)?;
-        index_log::compact(vault_dir, &blob, generation)?;
+        index_log::compact(vault_dir, master, &blob, generation)?;
         return Ok((generation, 0));
     }
 
@@ -505,7 +521,7 @@ pub(crate) fn set_padding(vault_dir: &Path, master: &Key, padding: Padding) -> R
 
     let generation = snapshot.generation.saturating_add(1);
     let blob = encode(&snapshot.files, master, generation, padding)?;
-    index_log::compact(vault_dir, &blob, generation)
+    index_log::compact(vault_dir, master, &blob, generation)
 }
 
 /// Computes the mutation batch that turns `old` into `new`.

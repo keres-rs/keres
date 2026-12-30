@@ -714,16 +714,6 @@ impl KeyStore {
         Ok(config)
     }
 
-    /// Unlocks using any slot in the parsed config.
-    pub(crate) fn unlock(&mut self, password: &str, config: &VaultConfig) -> Result<()> {
-        if self.is_unlocked() {
-            return Err(Error::VaultUnlocked);
-        }
-        let master = lock_master(config.unwrap_master_key(password)?)?;
-        self.master_key = Some(master);
-        Ok(())
-    }
-
     pub(crate) fn lock(&mut self) {
         self.master_key = None; // Key zeroizes on drop
     }
@@ -780,7 +770,9 @@ mod tests {
         store.lock();
         assert!(!store.is_unlocked());
 
-        store.unlock(password, &config).unwrap();
+        store
+            .adopt(config.unwrap_master_key(password).unwrap())
+            .unwrap();
         assert!(store.master_key().unwrap().is_locked_in_memory());
         assert_eq!(store.master_key().unwrap().expose(), &exposed);
         store.lock();
