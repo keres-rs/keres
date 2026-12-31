@@ -195,8 +195,15 @@ $ KERES_PASSWORD="$SECRET" keres add personal ./report.pdf
 ```
 
 Every password value is held in a zeroizing buffer and scrubbed when the
-process exits. On shared machines, prefer the terminal prompt or a
-permission-restricted password file over `KERES_PASSWORD`.
+process exits. `KERES_PASSWORD` is read once at startup and removed from the
+CLI process environment so child processes do not inherit it; it may still be
+visible in the original environment of a process that inspects `/proc` on
+shared machines. Prefer the terminal prompt or a permission-restricted
+password file over `KERES_PASSWORD`.
+
+Password files and recipient-key files must be valid UTF-8 and no larger than
+64 KiB; reads stop after 64 KiB + 1 byte, so larger files are rejected without
+being read in full.
 
 Commands that set a new password (`change-password`, `rotate`, `erase`,
 `recovery use`) still prompt for the new secret and its confirmation, even if

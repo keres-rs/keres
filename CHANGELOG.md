@@ -30,6 +30,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fsync as unsupported; non-Unix platforms remain best-effort.
 - Fill encrypted chunks across short source reads instead of emitting small
   chunks when a reader returns partial data.
+- The CLI captures `KERES_PASSWORD` into zeroizing memory and removes it from
+  its process environment at startup, and bounds password and recipient-key
+  file reads to 64 KiB.
+- The desktop client generates passwords with rejection sampling instead of
+  modulo reduction, stores secret UI fields in zeroizing buffers, clears
+  completed passphrase inputs, and scrubs copied secrets from the clipboard
+  after 30 seconds.
 
 ### Fixed
 

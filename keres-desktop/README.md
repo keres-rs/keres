@@ -21,6 +21,9 @@ portable.
 - **Reader/writer APIs.** The password store keeps plaintext in process memory
   with `Vault::add_from_reader` / `Vault::extract_to_writer`; it never writes a
   secret to a temporary file.
+- **Secret hygiene.** Password generation uses rejection sampling, secret UI
+  fields are held in zeroizing buffers, and copied secrets are cleared from
+  the clipboard after 30 seconds.
 - **Error mapping.** `keres::Error` is `#[non_exhaustive]`, so the UI handles
   known variants explicitly and falls back to a readable message for new ones.
 - **Honest security UX.** A dedicated page lists the threat model, known

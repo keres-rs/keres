@@ -171,6 +171,10 @@ copied together with the old key or config.
 - `Debug` for `Key` and `RecoveryCode` redacts the value.
 - Keys are not serialized, logged, or included in errors.
 - `Vault::lock` drops the in-memory master key.
+- The CLI removes `KERES_PASSWORD` from its process environment after copying
+  it into zeroizing memory. The desktop client stores secret inputs in
+  zeroizing buffers and clears copied secrets from the clipboard after 30
+  seconds.
 - The optional, off-by-default `memlock` Cargo feature moves the long-lived
   vault master key into locked, core-dump-excluded memory where supported.
   Locking failure is reported as `Error::MemoryLock` rather than falling back

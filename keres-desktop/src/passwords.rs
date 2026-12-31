@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use keres::{Error, Result, Vault};
+use zeroize::Zeroizing;
 
 pub(crate) fn require_new_passphrase(passphrase: &str) -> Result<()> {
     if passphrase.trim().is_empty() {
@@ -92,13 +93,13 @@ pub fn list_entries(session: &PasswordsStore) -> Result<Vec<(String, String, Str
     Ok(out)
 }
 
-fn read_entry(session: &PasswordsStore, entry_name: &str) -> Result<(String, String)> {
+fn read_entry(session: &PasswordsStore, entry_name: &str) -> Result<(Zeroizing<String>, String)> {
     let vault = session.vault.as_ref().ok_or(keres::Error::VaultLocked)?;
-    let mut content = Vec::new();
-    vault.extract_to_writer(entry_name, &mut content)?;
-    let text = String::from_utf8(content).map_err(|_| keres::Error::MalformedPayload)?;
+    let mut content = Zeroizing::new(Vec::new());
+    vault.extract_to_writer(entry_name, &mut *content)?;
+    let text = std::str::from_utf8(&content).map_err(|_| keres::Error::MalformedPayload)?;
     let mut lines = text.lines();
-    let password = lines.next().unwrap_or_default().to_string();
+    let password = Zeroizing::new(lines.next().unwrap_or_default().to_string());
     let username = lines.next().unwrap_or_default().to_string();
     Ok((password, username))
 }
@@ -114,7 +115,7 @@ pub fn save_entry(
     let vault = session.vault.as_mut().ok_or(keres::Error::VaultLocked)?;
     let clean = sanitize_name(name);
     let entry_name = format!("{clean}.txt");
-    let content = format!("{password}\n{username}\n");
+    let content = Zeroizing::new(format!("{password}\n{username}\n"));
 
     // Keep the plaintext in memory. The reader/writer API avoids the
     // temporary file the previous implementation needed, so secrets never
@@ -123,7 +124,7 @@ pub fn save_entry(
     Ok(format!("Saved entry '{name}'"))
 }
 
-pub fn entry_password(session: &PasswordsStore, entry_name: &str) -> Result<String> {
+pub fn entry_password(session: &PasswordsStore, entry_name: &str) -> Result<Zeroizing<String>> {
     let (password, _) = read_entry(session, entry_name)?;
     Ok(password)
 }
@@ -134,17 +135,31 @@ pub fn remove_entry(session: &mut PasswordsStore, entry_name: &str) -> Result<St
     Ok(format!("Removed entry '{entry_name}'"))
 }
 
-pub fn generate(length: usize, symbols: bool) -> Result<String> {
+fn unbiased_index(byte: u8, len: usize) -> Option<usize> {
+    // Reject bytes in the incomplete final block so every charset position
+    // has exactly the same probability.
+    let limit = 256 - (256 % len);
+    (usize::from(byte) < limit).then(|| usize::from(byte) % len)
+}
+
+pub fn generate(length: usize, symbols: bool) -> Result<Zeroizing<String>> {
     let mut charset: Vec<u8> =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".to_vec();
     if symbols {
         charset.extend_from_slice(b"!@#$%^&*-_=+?");
     }
-    let mut buf = vec![0u8; length];
-    keres::crypto::fill_random(&mut buf);
-    let mut out = String::with_capacity(length);
-    for b in buf {
-        out.push(charset[(b as usize) % charset.len()] as char);
+    let mut random = Zeroizing::new(vec![0u8; length.max(1)]);
+    let mut out = Zeroizing::new(String::with_capacity(length));
+    while out.len() < length {
+        keres::crypto::fill_random(random.as_mut_slice());
+        for &byte in random.as_slice() {
+            if let Some(index) = unbiased_index(byte, charset.len()) {
+                out.push(charset[index] as char);
+                if out.len() == length {
+                    break;
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -179,6 +194,24 @@ mod tests {
         };
         create(&mut store, "pw").unwrap();
         save_entry(&mut store, "note", "me", "").unwrap();
-        assert_eq!(entry_password(&store, "note.txt").unwrap(), "");
+        assert_eq!(entry_password(&store, "note.txt").unwrap().as_str(), "");
+    }
+
+    #[test]
+    fn rejection_sampling_is_unbiased_for_both_charsets() {
+        for len in [62usize, 78] {
+            let limit = 256 - (256 % len);
+            let mut counts = vec![0usize; len];
+            for byte in 0..=u8::MAX {
+                match unbiased_index(byte, len) {
+                    Some(index) => {
+                        assert!(usize::from(byte) < limit);
+                        counts[index] += 1;
+                    }
+                    None => assert!(usize::from(byte) >= limit),
+                }
+            }
+            assert!(counts.iter().all(|&count| count == 256 / len));
+        }
     }
 }

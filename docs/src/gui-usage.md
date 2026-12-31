@@ -17,6 +17,10 @@ compatibility contract.
   recovery of a closed vault.
 - The in-memory reader/writer APIs: the password store never writes plaintext
   to a temporary file.
+- Unbiased password generation and safer secret handling: generated passwords
+  use rejection sampling, secret fields are zeroized when replaced, cleared,
+  or dropped, and copied secrets are scrubbed from the clipboard after 30
+  seconds.
 - Honest security UX: a page that lists the threat model, known limitations,
   and the lack of an independent audit.
 - Readability controls: the navbar scales all text from 80% to 300%, and the

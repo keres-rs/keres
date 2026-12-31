@@ -267,7 +267,7 @@ impl App {
         } else {
             column![
                 card(
-                    text(&self.vt_recovery_code)
+                    text(self.vt_recovery_code.as_str())
                         .size(theme::sz(12.0))
                         .color(theme::TEXT)
                         .font(theme::MONO),
@@ -606,7 +606,7 @@ impl App {
                                 text(if self.pw_generated.is_empty() {
                                     "generated password appears here"
                                 } else {
-                                    &self.pw_generated
+                                    self.pw_generated.as_str()
                                 })
                                 .size(theme::sz(12.0))
                                 .color(if self.pw_generated.is_empty() {

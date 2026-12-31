@@ -1468,6 +1468,7 @@ dependencies = [
  "keres",
  "rfd",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
