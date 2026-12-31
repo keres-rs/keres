@@ -118,7 +118,31 @@ impl RecipientPublicKey {
     /// Parses the `keres1…` encoding produced by [`RecipientPublicKey`]'s
     /// [`fmt::Display`] implementation.
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(Self(decode(PUBLIC_PREFIX, text)?))
+        let key = Self(decode(PUBLIC_PREFIX, text)?);
+        key.validate()?;
+        Ok(key)
+    }
+
+    /// Rejects low-order points that can never produce a contributory
+    /// X25519 shared secret.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.is_contributory() {
+            return Err(Error::Operation(
+                "recipient public key is not a valid X25519 key".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a public key by running it through X25519 with a valid clamped
+    /// scalar. Any scalar multiple of the cofactor 8 yields the identity
+    /// exactly for points in the low-order subgroup, including non-canonical
+    /// encodings.
+    fn is_contributory(&self) -> bool {
+        let probe = StaticSecret::from([0x42; KEY_BYTES]);
+        probe
+            .diffie_hellman(&PublicKey::from(self.0))
+            .was_contributory()
     }
 
     /// Generates an ephemeral key pair and agrees with this public key.
@@ -141,10 +165,15 @@ impl RecipientPublicKey {
         Ok((ephemeral, Zeroizing::new(shared.to_bytes())))
     }
 
-    /// Builds a public key from raw config bytes, validating the length.
+    /// Builds a public key from raw config bytes, validating the length and
+    /// rejecting low-order points before any agreement is attempted.
     pub(crate) fn from_config_bytes(bytes: &[u8]) -> Result<Self> {
         let bytes: [u8; KEY_BYTES] = bytes.try_into().map_err(|_| Error::InvalidVault)?;
-        Ok(Self(bytes))
+        let key = Self(bytes);
+        if !key.is_contributory() {
+            return Err(Error::InvalidVault);
+        }
+        Ok(key)
     }
 }
 
@@ -270,5 +299,29 @@ mod tests {
             zero.ephemeral_agreement(),
             Err(Error::Operation(_))
         ));
+    }
+
+    fn hex_key(hex: &str) -> String {
+        format!("keres1{hex}")
+    }
+
+    #[test]
+    fn known_nonzero_low_order_points_are_rejected_when_parsed() {
+        for point in [
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ] {
+            assert!(
+                matches!(
+                    RecipientPublicKey::parse(&hex_key(point)),
+                    Err(Error::Operation(_))
+                ),
+                "low-order point {point} was accepted"
+            );
+        }
     }
 }

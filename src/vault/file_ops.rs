@@ -153,7 +153,7 @@ pub(crate) fn write_entry_from_reader(
         std::fs::rename(&tmp, &target)?;
         faults::hit();
         if let Some(parent) = target.parent() {
-            crate::fsutil::sync_dir(parent);
+            crate::fsutil::sync_dir(parent)?;
         }
         faults::hit();
         Ok((format!("{:x}", hasher.finalize()), written))

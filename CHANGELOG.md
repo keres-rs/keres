@@ -23,6 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   committed `.index.log` returns `Error::RollbackDetected`. Commits,
   compaction, rotation, recovery, and migration update the anchor only after
   the corresponding log/snapshot state is durable.
+- Reject all-zero and nonzero low-order X25519 public keys when parsing
+  recipient configs and public-key strings, before any agreement is attempted.
+- Surface directory-open and directory-fsync failures from Unix `atomic_write`
+  and other durability paths, except when the filesystem reports directory
+  fsync as unsupported; non-Unix platforms remain best-effort.
+- Fill encrypted chunks across short source reads instead of emitting small
+  chunks when a reader returns partial data.
 
 ### Fixed
 
@@ -35,6 +42,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Manifest version 5 adds `vault_id` and is written on the first mutation of
   older v3/v4 vaults, even when the logical index is unchanged. Whole-vault
   rollback including the in-vault anchor remains a documented limitation.
+- Documented that a failed group-commit barrier is sticky only for the live
+  shared in-process state and that the failed mutation may still have applied;
+  the error text now includes retry guidance.
 
 ## [0.9.1] - 2026-12-26
 

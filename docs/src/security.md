@@ -127,8 +127,9 @@ password and a tampered wrapping are both reported as
 A recipient wrapping uses ephemeral-static X25519. The owner generates an
 ephemeral key pair, computes `ss = X25519(sk_e, pk_r)`, derives
 `KEK = HKDF-SHA256(ss, salt = pk_e ‖ pk_r, info = "keres-vault-recipient-v1")`,
-and seals the master key with a random nonce. A non-contributory (low-order)
-exchange is rejected at both wrap and open time.
+and seals the master key with a random nonce. All-zero and other low-order
+public keys are rejected when `vault.config` is parsed, and a non-contributory
+exchange is also rejected at wrap and open time.
 
 AAD binds the recipient id and both public keys, so a wrapping cannot be
 transplanted to another slot or re-pointed at a different recipient. The
@@ -187,7 +188,11 @@ workspace crate, so the `keres` crate itself keeps `#![forbid(unsafe_code)]`.
 ## Filesystem and crash safety
 
 - All persistent writes use: create a temp file in the same directory →
-  restrict permissions → write → `sync_all` → `rename` → `sync_dir`.
+  restrict permissions → write → `sync_all` → `rename` → `sync_dir`. On
+  Unix, directory-open and directory-fsync failures are surfaced except when
+  the filesystem reports directory fsync as unsupported; non-Unix platforms
+  treat directory sync as best-effort. A caller that sees a directory-sync
+  error after a rename must treat the rename as possibly applied.
 - Temp files are opened with `O_CREAT | O_EXCL`, so an existing path or
   planted symlink causes failure instead of being written through. On Unix
   they are mode `0600` from creation.

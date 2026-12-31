@@ -53,7 +53,9 @@ struct Inner {
     completed_epoch: u64,
     /// Whether a waiter is currently performing the group fsync.
     syncing: bool,
-    /// Sticky I/O error from a failed barrier.
+    /// Sticky I/O error from a failed barrier. Shared only by tickets for
+    /// this `State`; because the registry holds a `Weak` reference, a fresh
+    /// operation after all in-flight peers have dropped starts a new state.
     failed: Option<String>,
     /// Latest rollback-anchor target registered with the log record.
     pending_anchor: Option<(u64, Key, AnchorTarget)>,
@@ -208,7 +210,9 @@ fn persist_anchor(vault_dir: &Path, anchor: Option<(Key, AnchorTarget)>) -> Resu
 }
 
 fn commit_failed(message: &str) -> Error {
-    Error::Operation(format!("index commit failed: {message}"))
+    Error::Operation(format!(
+        "index commit failed: {message}; the mutation may have applied — retry after concurrent writers finish"
+    ))
 }
 
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -238,6 +242,8 @@ fn state_for(vault_dir: &Path) -> Arc<State> {
     if let Some(state) = map.get(&key).and_then(Weak::upgrade) {
         return state;
     }
+    // Expired states are dropped here. A failed barrier therefore poisons
+    // only tickets that were live together; a later operation starts clean.
     map.retain(|_, weak| weak.strong_count() > 0);
     let state = Arc::new(State::default());
     map.insert(key, Arc::downgrade(&state));

@@ -476,15 +476,11 @@ impl RecipientSlot {
         {
             return Err(Error::InvalidVault);
         }
-        let recipient = RecipientPublicKey::from_config_bytes(&self.public_key)?;
-        let ephemeral = RecipientPublicKey::from_config_bytes(&self.ephemeral_public)?;
-        // An all-zero (or other low-order) key cannot produce a contributing
-        // shared secret; refuse it before it can sit in the config.
-        if recipient.to_bytes().iter().all(|byte| *byte == 0)
-            || ephemeral.to_bytes().iter().all(|byte| *byte == 0)
-        {
-            return Err(Error::InvalidVault);
-        }
+        // Both keys must be valid contributory X25519 points; this rejects
+        // all-zero and every other low-order point before it can sit in the
+        // config or reach the agreement step.
+        RecipientPublicKey::from_config_bytes(&self.public_key)?;
+        RecipientPublicKey::from_config_bytes(&self.ephemeral_public)?;
         if let Some(label) = &self.label {
             if !label_valid(label) {
                 return Err(Error::InvalidVault);
@@ -1152,6 +1148,42 @@ mod tests {
             VaultConfig::parse(&json),
             Err(Error::InvalidVault)
         ));
+    }
+
+    #[test]
+    fn nonzero_low_order_recipient_keys_are_rejected_at_parse_time() {
+        let master = Key::generate();
+        let config = VaultConfig::new(&master, "pw", KdfParams::new()).unwrap();
+        let (config, _) = config
+            .add_recipient(&master, "pw", &RecipientKey::generate().public_key(), None)
+            .unwrap();
+        let base = slots_of(&config).to_owned();
+        let decode = |hex: &str| -> Vec<u8> {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        };
+        for point in [
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ] {
+            for field in 0..2 {
+                let mut slot_config = base.clone();
+                if field == 0 {
+                    slot_config.recipients[0].public_key = decode(point);
+                } else {
+                    slot_config.recipients[0].ephemeral_public = decode(point);
+                }
+                let json = serde_json::to_string(&slot_config).unwrap();
+                assert!(
+                    matches!(VaultConfig::parse(&json), Err(Error::InvalidVault)),
+                    "low-order point in field {field} was accepted"
+                );
+            }
+        }
     }
 
     #[test]

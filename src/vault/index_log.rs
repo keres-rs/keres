@@ -711,7 +711,7 @@ pub(crate) fn sync_log(vault_dir: &Path) -> Result<()> {
                     Ok(())
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fsutil::sync_dir(&vault_dir.join("d"));
+                    fsutil::sync_dir(&vault_dir.join("d"))?;
                     faults::hit();
                     Ok(())
                 }
@@ -778,12 +778,12 @@ pub(crate) fn compact(
 
     fs::rename(next_snapshot_path(vault_dir), manifest::path(vault_dir))?;
     faults::hit();
-    fsutil::sync_dir(&vault_dir.join("d"));
+    fsutil::sync_dir(&vault_dir.join("d"))?;
 
     fsutil::remove_file_if_exists(&log_path(vault_dir))?;
     fs::rename(next_log_path(vault_dir), log_path(vault_dir))?;
     faults::hit();
-    fsutil::sync_dir(&vault_dir.join("d"));
+    fsutil::sync_dir(&vault_dir.join("d"))?;
 
     // Advance the rollback anchor before removing the journal. If this
     // crashes, recovery repeats the same update idempotently.
@@ -849,7 +849,7 @@ pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
 
     if next_matches && !canonical_matches {
         fs::rename(&next_snapshot, &canonical)?;
-        fsutil::sync_dir(&vault_dir.join("d"));
+        fsutil::sync_dir(&vault_dir.join("d"))?;
     } else if !canonical_matches {
         // Neither snapshot matches the journal. Leave the evidence in place.
         return Err(Error::InvalidVault);
@@ -873,7 +873,7 @@ pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
             }
             fsutil::remove_file_if_exists(&canonical_log)?;
             fs::rename(&next_log, &canonical_log)?;
-            fsutil::sync_dir(&vault_dir.join("d"));
+            fsutil::sync_dir(&vault_dir.join("d"))?;
             next_header
         }
     };

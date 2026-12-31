@@ -225,7 +225,7 @@ pub(crate) fn run(
 
     std::fs::rename(next_manifest_path(vault_dir), manifest::path(vault_dir))?;
     faults::hit();
-    fsutil::sync_dir(&vault_dir.join("d"));
+    fsutil::sync_dir(&vault_dir.join("d"))?;
 
     report.recovery_kit_removed = recovery::exists(vault_dir);
     recovery::remove(vault_dir)?;
@@ -326,7 +326,7 @@ pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
 
     if next_matches && !canonical_matches {
         fs::rename(&next, &canonical)?;
-        fsutil::sync_dir(&vault_dir.join("d"));
+        fsutil::sync_dir(&vault_dir.join("d"))?;
     } else if !canonical_matches && !next_matches {
         // The staged manifest is gone or damaged. Leave the journal and all
         // other evidence in place rather than deleting anything unreviewed.

@@ -541,6 +541,14 @@ pending group (including its anchor update), and advance the anchor before
 removing their recovery journal. A record can therefore never be dropped by a
 snapshot swap that did not include it.
 
+A barrier failure is sticky for the live group: concurrent writers sharing the
+same in-process state receive the same error rather than racing another sync.
+The registry holds only weak references, so once those tickets are gone a
+later operation starts with fresh barrier state. Because the failed record may
+already have reached the log, callers must treat it as possibly applied and
+re-check or retry only after in-flight writers finish; the error text includes
+that guidance.
+
 When the log reaches 512 records or 8 MiB, the next save compacts it: a fresh
 snapshot is written, a new empty log is created that names it by SHA-256, and
 the old log is removed. Compaction is journaled in `d/.index.compact`; the
@@ -617,7 +625,9 @@ state.
 
 - All persistent writes go through: create a temp file in the same directory →
   restrict to owner-only → write → `sync_all()` → `rename()` over the target
-  → `sync_dir()` on the parent directory.
+  → `sync_dir()` on the parent directory. Directory-sync errors are returned
+  on Unix except where the filesystem reports directory fsync unsupported;
+  elsewhere the sync is best-effort.
 - Containers and snapshots are immutable once written; updates replace whole
   files via temp + rename. The index log is the one append-in-place file; it is
   record-framed so a short torn final write is detected and truncated, while a

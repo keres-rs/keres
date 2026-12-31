@@ -91,6 +91,8 @@ Covered:
   crash, and is accepted and re-anchored on load;
 - the copy-on-write rule for replaces and the commit-before-delete rule for
   removals.
+- directory-sync failures on Unix are reported except where the filesystem
+  reports directory fsync unsupported; the failure may occur after the rename.
 
 Not covered by this harness:
 

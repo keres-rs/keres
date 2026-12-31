@@ -2437,7 +2437,7 @@ fn stream_blob_to_file(
         faults::hit();
         fs::rename(&tmp, target)?;
         faults::hit();
-        crate::fsutil::sync_dir(target.parent().unwrap_or_else(|| Path::new(".")));
+        crate::fsutil::sync_dir(target.parent().unwrap_or_else(|| Path::new(".")))?;
         faults::hit();
         Ok(())
     })();
