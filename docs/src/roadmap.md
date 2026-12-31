@@ -12,9 +12,11 @@ compatibility or convenience.
 - **Timing and count hardening.** Explore optional timing jitter and mutation
   count bucketing for the index log. Access-pattern hiding remains out of
   scope. See the [design note](./timing-hardening.md).
-- **Rollback detection.** Investigate a MAC'd monotonically increasing
-  generation stored outside the vault directory. Without trusted external
-  state this improves detection, not prevention. See the
+- **External rollback anchors.** The in-vault authenticated anchor now detects
+  log deletion/substitution and committed-record truncation. A
+  MAC'd monotonically increasing generation stored outside the vault directory
+  would also detect whole-directory rollback, but without trusted external
+  state detection, not prevention, is possible. See the
   [design note](./rollback-detection.md).
 - **Documentation and examples.** Keep the book, rustdoc, and CLI help in
   sync; add end-to-end examples for recovery and rotation.

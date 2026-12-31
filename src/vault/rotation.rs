@@ -137,7 +137,8 @@ pub(crate) fn run(
     discarded_recipients: usize,
     removed: &HashSet<String>,
 ) -> Result<RotationReport> {
-    let (old_files, padding) = manifest::load_with_padding(vault_dir, old_master)?;
+    let (old_files, padding, old_vault_id) = manifest::load_with_vault_id(vault_dir, old_master)?;
+    let vault_id = old_vault_id.unwrap_or_else(manifest::new_vault_id);
 
     let mut new_files = ManifestMap::new();
     let mut report = RotationReport {
@@ -176,7 +177,8 @@ pub(crate) fn run(
         new_files.insert(vault_path.clone(), meta);
     }
 
-    let manifest_blob = manifest::encode(&new_files, new_master, 1, padding)?;
+    let manifest_blob =
+        manifest::encode_with_vault_id(&new_files, new_master, 1, padding, vault_id)?;
     let digest = sha256_bytes(&manifest_blob);
     fsutil::atomic_write(&next_manifest_path(vault_dir), &manifest_blob)?;
 
@@ -235,6 +237,16 @@ pub(crate) fn run(
     // writer must not return before one of the two is on disk.
     index_log::flush_pending(vault_dir)?;
     index_log::remove_all(vault_dir)?;
+    index_log::write_anchor(
+        vault_dir,
+        new_master,
+        &index_log::AnchorTarget {
+            vault_id,
+            generation: 1,
+            records: 0,
+            log_id: None,
+        },
+    )?;
     faults::hit();
 
     // Old blobs are unreachable under the new master. Best-effort cleanup; the
@@ -326,6 +338,21 @@ pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
     recovery::remove(vault_dir)?;
     // The old log belonged to the pre-rotation snapshot/master.
     index_log::remove_all(vault_dir)?;
+    if let Some((vault_id, snapshot_generation)) =
+        manifest::snapshot_file_identity(&canonical, master)?
+    {
+        index_log::write_anchor(
+            vault_dir,
+            master,
+            &index_log::AnchorTarget {
+                vault_id,
+                generation: snapshot_generation,
+                records: 0,
+                log_id: None,
+            },
+        )?;
+        faults::hit();
+    }
     // The old master is no longer available here, but the authenticated
     // journal records the old blob paths so recovery can still remove
     // old-key ciphertext.

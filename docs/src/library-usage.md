@@ -384,8 +384,9 @@ if report.missing.is_empty() && report.corrupted.is_empty() {
 `verify` authenticates every blob and the replayed index. It checks the
 plaintext size and the SHA-256 content hash recorded in the index, so a
 storage attacker cannot substitute an older valid blob under the same entry
-ID. It does not write plaintext to disk and does not detect rollback of the
-entire vault directory.
+ID. It does not write plaintext to disk. The authenticated in-vault rollback
+anchor detects log deletion/substitution and committed-record truncation, but
+not rollback of the entire vault directory including the anchor.
 
 `prune_orphans` deletes `.enc` blobs and stale temp files under `d/` that no
 index record references. It requires an unlocked vault and refuses to run if

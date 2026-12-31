@@ -9,6 +9,7 @@
 //! +-- d/
 //!     |-- .manifest.enc   encrypted snapshot of the index
 //!     |-- .index.log      encrypted append-only mutations after that snapshot
+//!     |-- .index.anchor   authenticated rollback/truncation anchor
 //!     +-- <hash>/<hash>.enc  per-entry ciphertext blobs
 //! ```
 //!
@@ -96,7 +97,7 @@ fn init_residue_is_clean(vault_dir: &Path) -> Result<bool> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == ".manifest.enc" {
+        if name == ".manifest.enc" || name == ".index.anchor" {
             continue;
         }
         // Atomic writes leave hidden `.<name>.tmp-<pid>-<nonce>` files behind
@@ -488,12 +489,13 @@ impl Vault {
             if !init_residue_is_clean(&self.path)? {
                 return Err(Error::VaultExists);
             }
-            // Clear the old snapshot before installing the new marker so a
-            // crash during retry cannot pair the new marker with the old
-            // snapshot's different digest.
+            // Clear the old snapshot and anchor before installing the new
+            // marker so a crash during retry cannot pair the new marker with
+            // the old snapshot's different digest.
             crate::fsutil::remove_file_if_exists(&manifest_path)?;
+            index_log::remove_anchor(&self.path)?;
             crate::fsutil::remove_file_if_exists(&marker_path)?;
-        } else if manifest_path.exists() {
+        } else if manifest_path.exists() || index_log::anchor_exists(&self.path) {
             // A config-less vault whose index still exists is not safe to
             // overwrite: `init` would destroy the (possibly still recoverable)
             // data, and the caller should recover or remove it explicitly.
@@ -503,11 +505,13 @@ impl Vault {
         let result = (|| -> Result<()> {
             let config = self.keystore.init(password, options.kdf)?;
             let config_json = encode_config(&config)?;
-            let manifest_blob = manifest::encode(
+            let vault_id = manifest::new_vault_id();
+            let manifest_blob = manifest::encode_with_vault_id(
                 &ManifestMap::new(),
                 self.keystore.master_key()?,
                 1,
                 options.padding,
+                vault_id,
             )?;
             let marker = InitMarker {
                 version: INIT_MARKER_VERSION,
@@ -515,14 +519,25 @@ impl Vault {
             };
             let marker_json = serde_json::to_string(&marker).map_err(|_| Error::InvalidVault)?;
 
-            // Write the marker, then snapshot, then config (the commit point).
-            // If the process dies before the config, the marker identifies the
-            // snapshot as init residue so a retry can finish safely. The
-            // reverse order would leave an initialized-looking vault whose
-            // index is missing.
+            // Write the marker, then snapshot + anchor, then config (the commit
+            // point). If the process dies before the config, the marker
+            // identifies the snapshot as init residue so a retry can finish
+            // safely. The reverse order would leave an initialized-looking
+            // vault whose index is missing.
             crate::fsutil::atomic_write(&marker_path, marker_json.as_bytes())?;
             index_log::remove_all(&self.path)?;
+            index_log::remove_anchor(&self.path)?;
             crate::fsutil::atomic_write(&manifest_path, &manifest_blob)?;
+            index_log::write_anchor(
+                &self.path,
+                self.keystore.master_key()?,
+                &index_log::AnchorTarget {
+                    vault_id,
+                    generation: 1,
+                    records: 0,
+                    log_id: None,
+                },
+            )?;
             crate::fsutil::atomic_write(&self.config_path(), config_json.as_bytes())?;
             crate::fsutil::remove_file_if_exists(&marker_path)?;
             Ok(())

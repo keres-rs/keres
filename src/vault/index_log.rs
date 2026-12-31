@@ -28,9 +28,11 @@
 //! # Crash safety
 //!
 //! A record is written with one `write_all` followed by `sync_data`. A crash
-//! may leave a torn final record; replay stops at the last valid record and
-//! the next append truncates the tail. Tampering or a gap in the middle is an
-//! error, not a silent truncation.
+//! may leave a short final record; replay stops at the last valid record and
+//! the next append truncates the incomplete tail. A fully-framed final record
+//! that fails AEAD is an error, never treated as a torn write. An
+//! authenticated rollback anchor records the committed generation, record
+//! count, and log id so deleting or truncating committed records is detected.
 //!
 //! Compaction is journaled in `d/.index.compact`. The journal names the new
 //! snapshot hash and carries an HMAC-SHA256 tag under the master key; recovery
@@ -73,6 +75,17 @@ const MAX_COMPACT_JOURNAL_LEN: u64 = 64 * 1024;
 const COMPACT_MAC_SALT: &[u8] = b"keres-index-compact-journal-salt-v2";
 /// Domain separation for the compaction journal MAC payload.
 const COMPACT_MAC_INFO: &[u8] = b"keres-index-compact-journal-v2";
+/// Authenticated rollback anchor beside the snapshot/log.
+const ANCHOR_FILE: &str = ".index.anchor";
+/// Rollback anchor schema version.
+const ANCHOR_VERSION: u32 = 1;
+/// Upper bound on accepted anchor JSON.
+const MAX_ANCHOR_LEN: u64 = 4096;
+/// Domain separation for the rollback anchor MAC key.
+const ANCHOR_MAC_SALT: &[u8] = b"keres-rollback-anchor-salt-v1";
+/// Domain separation for the rollback anchor MAC payload.
+const ANCHOR_MAC_INFO: &[u8] = b"keres-rollback-anchor-v1";
+const VAULT_ID_LEN: usize = 16;
 
 const MAGIC: &[u8; 8] = b"KERESIDX";
 const VERSION: u16 = 1;
@@ -126,6 +139,218 @@ struct CompactMacInput {
     version: u32,
     generation: u64,
     snapshot_sha256: [u8; HASH_LEN],
+}
+
+/// The rollback-anchor tuple for one authenticated index state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnchorTarget {
+    pub vault_id: [u8; VAULT_ID_LEN],
+    pub generation: u64,
+    pub records: u64,
+    pub log_id: Option<[u8; HASH_LEN]>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnchorFile {
+    version: u32,
+    vault_id: [u8; VAULT_ID_LEN],
+    generation: u64,
+    records: u64,
+    #[serde(default)]
+    log_id: Option<[u8; HASH_LEN]>,
+    mac: [u8; HASH_LEN],
+}
+
+#[derive(Serialize)]
+struct AnchorMacInput<'a> {
+    version: u32,
+    vault_id: &'a [u8; VAULT_ID_LEN],
+    generation: u64,
+    records: u64,
+    log_id: &'a Option<[u8; HASH_LEN]>,
+}
+
+impl AnchorFile {
+    fn target(&self) -> AnchorTarget {
+        AnchorTarget {
+            vault_id: self.vault_id,
+            generation: self.generation,
+            records: self.records,
+            log_id: self.log_id,
+        }
+    }
+}
+
+fn anchor_mac(
+    master: &Key,
+    version: u32,
+    vault_id: &[u8; VAULT_ID_LEN],
+    generation: u64,
+    records: u64,
+    log_id: &Option<[u8; HASH_LEN]>,
+) -> [u8; HASH_LEN] {
+    let payload = serde_json::to_vec(&AnchorMacInput {
+        version,
+        vault_id,
+        generation,
+        records,
+        log_id,
+    })
+    .expect("serializing fixed fields cannot fail");
+    let key = crypto::derive_subkey(master, ANCHOR_MAC_SALT, ANCHOR_MAC_INFO);
+    crypto::hmac_sha256(key.expose(), &payload)
+}
+
+fn read_anchor(vault_dir: &Path, master: &Key) -> Result<Option<AnchorFile>> {
+    let Some(bytes) = fsutil::read_bounded(&anchor_path(vault_dir), MAX_ANCHOR_LEN)? else {
+        return Ok(None);
+    };
+    let anchor: AnchorFile = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidVault)?;
+    if anchor.version != ANCHOR_VERSION {
+        return Err(Error::UnsupportedVersion(anchor.version));
+    }
+    let expected = anchor_mac(
+        master,
+        anchor.version,
+        &anchor.vault_id,
+        anchor.generation,
+        anchor.records,
+        &anchor.log_id,
+    );
+    if !crypto::secure_compare(&expected, &anchor.mac) {
+        return Err(Error::Authentication);
+    }
+    Ok(Some(anchor))
+}
+
+/// Writes the authenticated rollback anchor for `target`.
+///
+/// Callers must hold the exclusive vault lock unless they are refreshing an
+/// anchor after observing a newer authenticated index state during load.
+pub(crate) fn write_anchor(vault_dir: &Path, master: &Key, target: &AnchorTarget) -> Result<()> {
+    let mac = anchor_mac(
+        master,
+        ANCHOR_VERSION,
+        &target.vault_id,
+        target.generation,
+        target.records,
+        &target.log_id,
+    );
+    let anchor = AnchorFile {
+        version: ANCHOR_VERSION,
+        vault_id: target.vault_id,
+        generation: target.generation,
+        records: target.records,
+        log_id: target.log_id,
+        mac,
+    };
+    let json = serde_json::to_vec(&anchor).map_err(|_| Error::InvalidVault)?;
+    if json.len() as u64 > MAX_ANCHOR_LEN {
+        return Err(Error::Operation(
+            "rollback anchor exceeds the size limit".into(),
+        ));
+    }
+    fsutil::atomic_write(&anchor_path(vault_dir), &json)
+}
+
+/// Writes `target` unless a valid anchor already records an equal or newer
+/// state (for example when another process compacted the log meanwhile).
+pub(crate) fn write_anchor_monotonic(
+    vault_dir: &Path,
+    master: &Key,
+    target: &AnchorTarget,
+) -> Result<()> {
+    if let Some(existing) = read_anchor(vault_dir, master)? {
+        let anchor = existing.target();
+        if anchor.vault_id != target.vault_id {
+            return Err(Error::RollbackDetected);
+        }
+        let old = (anchor.generation, anchor.records);
+        let new = (target.generation, target.records);
+        if new < old {
+            return Ok(());
+        }
+        if new == old {
+            if anchor.log_id == target.log_id {
+                return Ok(());
+            }
+            return Err(Error::RollbackDetected);
+        }
+        // Within one generation the log must be extended, not replaced.
+        if target.generation == anchor.generation
+            && !(anchor.log_id.is_none() && anchor.records == 0 && anchor.generation > 0)
+            && anchor.log_id != target.log_id
+        {
+            return Err(Error::RollbackDetected);
+        }
+    }
+    write_anchor(vault_dir, master, target)
+}
+
+/// Verifies the rollback anchor against the replayed index state.
+///
+/// A missing anchor for a v5 snapshot, a mismatched vault id, or an index
+/// state older than the anchor is [`Error::RollbackDetected`]. A newer state
+/// means a crash happened after the log/snapshot became durable but before the
+/// anchor update; it is accepted and the anchor is refreshed.
+pub(crate) fn verify_anchor(
+    vault_dir: &Path,
+    master: &Key,
+    vault_id: Option<[u8; VAULT_ID_LEN]>,
+    snapshot_generation: u64,
+    log: Option<&LogInfo>,
+) -> Result<()> {
+    let Some(vault_id) = vault_id else {
+        // Pre-v5 snapshots predate the anchor and upgrade on their next write.
+        return Ok(());
+    };
+    let observed = AnchorTarget {
+        vault_id,
+        generation: snapshot_generation,
+        records: log.map_or(0, |info| info.next_index),
+        log_id: log.map(|info| info.header.log_id),
+    };
+    let Some(anchor) = read_anchor(vault_dir, master)? else {
+        return Err(Error::RollbackDetected);
+    };
+    let recorded = anchor.target();
+    if recorded.vault_id != observed.vault_id {
+        return Err(Error::RollbackDetected);
+    }
+    let old = (recorded.generation, recorded.records);
+    let new = (observed.generation, observed.records);
+    if new < old {
+        return Err(Error::RollbackDetected);
+    }
+    if new == old {
+        if recorded.log_id != observed.log_id {
+            return Err(Error::RollbackDetected);
+        }
+        return Ok(());
+    }
+    if observed.generation == recorded.generation {
+        match (recorded.log_id, observed.log_id) {
+            // A fresh vault has no log until its first append.
+            (None, Some(_)) if recorded.records == 0 => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return Err(Error::RollbackDetected),
+        }
+    }
+    write_anchor(vault_dir, master, &observed)
+}
+
+/// Whether an anchor file exists.
+pub(crate) fn anchor_exists(vault_dir: &Path) -> bool {
+    anchor_path(vault_dir).is_file()
+}
+
+/// Removes the anchor file if present.
+pub(crate) fn remove_anchor(vault_dir: &Path) -> Result<()> {
+    fsutil::remove_file_if_exists(&anchor_path(vault_dir))
+}
+
+fn anchor_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("d").join(ANCHOR_FILE)
 }
 
 fn compact_journal_mac(
@@ -339,11 +564,9 @@ pub(crate) fn replay(
         )
         .is_err()
         {
-            // A crash can leave the final record fully sized but unreadable.
-            // Anything before the final bytes is treated as tampering.
-            if record_end == file_len {
-                break;
-            }
+            // Only a short/incomplete trailing write is a torn append. A
+            // fully-framed record that fails authentication is tampering;
+            // the rollback anchor catches truncation of committed records.
             return Err(Error::Authentication);
         }
 
@@ -368,14 +591,15 @@ pub(crate) fn replay(
 /// Returns the updated metadata plus a commit ticket. The record is written
 /// under the caller's exclusive lock but is not fsynced here: the caller drops
 /// the lock and waits on the ticket so concurrent writers can share one
-/// barrier. A torn tail from an earlier crash is truncated first, so new
-/// records are always replayable.
+/// barrier. A short torn tail from an earlier crash is truncated first, so new
+/// records are always replayable; a full-size corrupt record fails replay.
 pub(crate) fn append(
     vault_dir: &Path,
     master: &Key,
     snapshot_sha256: &[u8; HASH_LEN],
     generation: u64,
     log: Option<&LogInfo>,
+    vault_id: Option<[u8; VAULT_ID_LEN]>,
     ops: &[LogOp],
 ) -> Result<(LogInfo, commit::Ticket)> {
     if ops.is_empty() {
@@ -452,7 +676,13 @@ pub(crate) fn append(
 
     info.next_index += 1;
     info.valid_len += record.len() as u64;
-    Ok((info, commit::register(vault_dir)))
+    let anchor = vault_id.map(|vault_id| AnchorTarget {
+        vault_id,
+        generation: info.generation,
+        records: info.next_index,
+        log_id: Some(info.header.log_id),
+    });
+    Ok((info, commit::register(vault_dir, master, anchor)))
 }
 
 /// Flushes the current log so every pending record becomes durable.
@@ -517,6 +747,12 @@ pub(crate) fn compact(
     // writer must not return before one of the two is on disk.
     flush_pending(vault_dir)?;
 
+    let (vault_id, snapshot_generation) =
+        manifest::snapshot_identity(snapshot, master)?.ok_or(Error::InvalidVault)?;
+    if snapshot_generation != generation {
+        return Err(Error::InvalidVault);
+    }
+
     let snapshot_sha256 = digest(snapshot);
     fsutil::atomic_write(&next_snapshot_path(vault_dir), snapshot)?;
 
@@ -548,6 +784,20 @@ pub(crate) fn compact(
     fs::rename(next_log_path(vault_dir), log_path(vault_dir))?;
     faults::hit();
     fsutil::sync_dir(&vault_dir.join("d"));
+
+    // Advance the rollback anchor before removing the journal. If this
+    // crashes, recovery repeats the same update idempotently.
+    write_anchor(
+        vault_dir,
+        master,
+        &AnchorTarget {
+            vault_id,
+            generation,
+            records: 0,
+            log_id: Some(header.log_id),
+        },
+    )?;
+    faults::hit();
 
     fsutil::remove_file_if_exists(&compact_path(vault_dir))?;
     faults::hit();
@@ -607,31 +857,49 @@ pub(crate) fn recover(vault_dir: &Path, master: &Key) -> Result<()> {
 
     // The snapshot is now authoritative; the old log cannot extend it. If the
     // canonical log already names the new snapshot/generation, a previous run
-    // installed it and only cleanup is left.
+    // installed it and only cleanup is left. Otherwise promote a valid staged
+    // log without deleting the old one first.
     let canonical_log = log_path(vault_dir);
     let next_log = next_log_path(vault_dir);
-    if log_matches(&canonical_log, &journal) {
-        fsutil::remove_file_if_exists(&next_log)?;
-    } else {
-        fsutil::remove_file_if_exists(&canonical_log)?;
-        if next_log.is_file() {
-            let mut header_bytes = vec![0u8; HEADER_LEN];
-            let mut file = File::open(&next_log)?;
-            file.read_exact(&mut header_bytes)
-                .map_err(|_| Error::InvalidVault)?;
-            let header = Header::parse(&header_bytes)?;
-            if header.snapshot_sha256 != journal.snapshot_sha256
-                || header.generation != journal.generation
-            {
+    let installed_header = match read_log_header(&canonical_log) {
+        Some(header) if header_matches(&header, &journal) => {
+            fsutil::remove_file_if_exists(&next_log)?;
+            header
+        }
+        _ => {
+            let next_header = read_log_header(&next_log).ok_or(Error::InvalidVault)?;
+            if !header_matches(&next_header, &journal) {
                 return Err(Error::InvalidVault);
             }
+            fsutil::remove_file_if_exists(&canonical_log)?;
             fs::rename(&next_log, &canonical_log)?;
             fsutil::sync_dir(&vault_dir.join("d"));
+            next_header
         }
-    }
+    };
 
     // The staged snapshot is now either canonical or stale.
     fsutil::remove_file_if_exists(&next_snapshot)?;
+
+    if let Some((vault_id, snapshot_generation)) =
+        manifest::snapshot_file_identity(&canonical, master)?
+    {
+        if snapshot_generation != journal.generation {
+            return Err(Error::InvalidVault);
+        }
+        write_anchor(
+            vault_dir,
+            master,
+            &AnchorTarget {
+                vault_id,
+                generation: journal.generation,
+                records: 0,
+                log_id: Some(installed_header.log_id),
+            },
+        )?;
+        faults::hit();
+    }
+
     fsutil::remove_file_if_exists(&marker)?;
     Ok(())
 }
@@ -680,22 +948,17 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; HASH_LEN] {
     hasher.finalize().into()
 }
 
-/// Whether `path` holds a log header naming the journal's snapshot/generation.
-fn log_matches(path: &Path, journal: &CompactJournal) -> bool {
+/// Reads and parses a log header without trusting the rest of the file.
+fn read_log_header(path: &Path) -> Option<Header> {
     let mut bytes = vec![0u8; HEADER_LEN];
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    if file.read_exact(&mut bytes).is_err() {
-        return false;
-    }
-    match Header::parse(&bytes) {
-        Ok(header) => {
-            header.snapshot_sha256 == journal.snapshot_sha256
-                && header.generation == journal.generation
-        }
-        Err(_) => false,
-    }
+    let mut file = File::open(path).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Header::parse(&bytes).ok()
+}
+
+/// Whether `header` names the journal's snapshot/generation.
+fn header_matches(header: &Header, journal: &CompactJournal) -> bool {
+    header.snapshot_sha256 == journal.snapshot_sha256 && header.generation == journal.generation
 }
 
 fn log_path(vault_dir: &Path) -> PathBuf {
@@ -770,7 +1033,7 @@ mod tests {
         let snapshot = b"snapshot-one";
         let hash = digest(snapshot);
 
-        let info = append(dir, &master, &hash, 7, None, &[put("a"), put("b")])
+        let info = append(dir, &master, &hash, 7, None, None, &[put("a"), put("b")])
             .unwrap()
             .0;
         assert_eq!(info.next_index, 1);
@@ -780,6 +1043,7 @@ mod tests {
             &hash,
             7,
             Some(&info),
+            None,
             &[LogOp::Delete { path: "a".into() }, put("c")],
         )
         .unwrap()
@@ -802,7 +1066,9 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot-one";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 3, None, &[put("a")]).unwrap().0;
+        let info = append(dir, &master, &hash, 3, None, None, &[put("a")])
+            .unwrap()
+            .0;
 
         // A different snapshot cannot replay this log.
         let mut files = ManifestMap::new();
@@ -820,11 +1086,11 @@ mod tests {
 
         // Appends must name the same snapshot and generation.
         assert!(matches!(
-            append(dir, &master, &other, 3, Some(&info), &[put("b")]),
+            append(dir, &master, &other, 3, Some(&info), None, &[put("b")]),
             Err(Error::InvalidVault)
         ));
         assert!(matches!(
-            append(dir, &master, &hash, 4, Some(&info), &[put("b")]),
+            append(dir, &master, &hash, 4, Some(&info), None, &[put("b")]),
             Err(Error::InvalidVault)
         ));
     }
@@ -836,12 +1102,12 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
-        // A second record makes the first failure provably tampering rather
-        // than a crash-torn final write. (On its own, a single unreadable
-        // final record is indistinguishable from a torn append; the snapshot
-        // is authenticated first in every real load path.)
-        append(dir, &master, &hash, 1, Some(&info), &[put("b")]).unwrap();
+        let info = append(dir, &master, &hash, 1, None, None, &[put("a")])
+            .unwrap()
+            .0;
+        // A second record makes the first failure provably tampering even
+        // before considering the fully-framed final-record rule.
+        append(dir, &master, &hash, 1, Some(&info), None, &[put("b")]).unwrap();
 
         let mut files = ManifestMap::new();
         assert!(matches!(
@@ -857,7 +1123,9 @@ mod tests {
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
+        let info = append(dir, &master, &hash, 1, None, None, &[put("a")])
+            .unwrap()
+            .0;
 
         // Simulate a crash halfway through the next record's write.
         let mut file = OpenOptions::new().append(true).open(log_path(dir)).unwrap();
@@ -871,7 +1139,7 @@ mod tests {
         assert!(files.contains_key("a"));
 
         // The next append discards the torn tail before writing.
-        let info3 = append(dir, &master, &hash, 1, Some(&info2), &[put("b")])
+        let info3 = append(dir, &master, &hash, 1, Some(&info2), None, &[put("b")])
             .unwrap()
             .0;
         assert_eq!(info3.next_index, 2);
@@ -886,14 +1154,138 @@ mod tests {
     }
 
     #[test]
+    fn full_sized_corrupt_final_record_is_not_treated_as_torn() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        let snapshot = b"snapshot";
+        let hash = digest(snapshot);
+        append(dir, &master, &hash, 1, None, None, &[put("a")]).unwrap();
+
+        // Flip the final authentication tag byte while keeping the framed
+        // record full length. This must be rejected, not silently dropped.
+        let mut bytes = std::fs::read(log_path(dir)).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        std::fs::write(log_path(dir), &bytes).unwrap();
+
+        let mut files = ManifestMap::new();
+        assert!(matches!(
+            replay(dir, &master, &mut files, Some(&hash), 1),
+            Err(Error::Authentication)
+        ));
+        assert_eq!(std::fs::read(log_path(dir)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn rollback_anchor_detects_rollback_and_log_replacement() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        let vault_id = [7u8; VAULT_ID_LEN];
+        let other_log = [10u8; HASH_LEN];
+
+        // A fresh vault has no log.
+        write_anchor(
+            dir,
+            &master,
+            &AnchorTarget {
+                vault_id,
+                generation: 1,
+                records: 0,
+                log_id: None,
+            },
+        )
+        .unwrap();
+        verify_anchor(dir, &master, Some(vault_id), 1, None).unwrap();
+
+        // Once records exist, removing the log is rollback/truncation.
+        let (info, ticket) = append(
+            dir,
+            &master,
+            &digest(b"snap"),
+            1,
+            None,
+            Some(vault_id),
+            &[put("a")],
+        )
+        .unwrap();
+        ticket.wait().unwrap();
+        verify_anchor(dir, &master, Some(vault_id), 1, Some(&info)).unwrap();
+        assert!(matches!(
+            verify_anchor(dir, &master, Some(vault_id), 1, None),
+            Err(Error::RollbackDetected)
+        ));
+
+        // Replacing the log for the same record count is also detected.
+        let mut replaced = info.clone();
+        replaced.header.log_id = other_log;
+        assert!(matches!(
+            verify_anchor(dir, &master, Some(vault_id), 1, Some(&replaced)),
+            Err(Error::RollbackDetected)
+        ));
+
+        // A newer state with the same log id is accepted and refreshes the
+        // anchor after a crash between log sync and anchor update.
+        let (newer, ticket) = append(
+            dir,
+            &master,
+            &digest(b"snap"),
+            1,
+            Some(&info),
+            Some(vault_id),
+            &[put("b")],
+        )
+        .unwrap();
+        ticket.wait().unwrap();
+        verify_anchor(dir, &master, Some(vault_id), 1, Some(&newer)).unwrap();
+        assert!(matches!(
+            verify_anchor(dir, &master, Some(vault_id), 1, Some(&info)),
+            Err(Error::RollbackDetected)
+        ));
+
+        // A missing anchor is fail-closed for v5 identities, but legacy
+        // snapshots without a vault id remain loadable.
+        remove_anchor(dir).unwrap();
+        assert!(matches!(
+            verify_anchor(dir, &master, Some(vault_id), 1, Some(&newer)),
+            Err(Error::RollbackDetected)
+        ));
+        verify_anchor(dir, &master, None, 1, None).unwrap();
+    }
+
+    #[test]
+    fn tampered_rollback_anchor_is_an_authentication_error() {
+        let tmp = temp_vault();
+        let dir = tmp.path();
+        let master = Key::generate();
+        let target = AnchorTarget {
+            vault_id: [1u8; VAULT_ID_LEN],
+            generation: 1,
+            records: 0,
+            log_id: None,
+        };
+        write_anchor(dir, &master, &target).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(anchor_path(dir)).unwrap()).unwrap();
+        value["generation"] = serde_json::json!(2);
+        std::fs::write(anchor_path(dir), serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            verify_anchor(dir, &master, Some(target.vault_id), 1, None),
+            Err(Error::Authentication)
+        ));
+    }
+
+    #[test]
     fn tampering_with_a_middle_record_is_fatal() {
         let tmp = temp_vault();
         let dir = tmp.path();
         let master = Key::generate();
         let snapshot = b"snapshot";
         let hash = digest(snapshot);
-        let info = append(dir, &master, &hash, 1, None, &[put("a")]).unwrap().0;
-        append(dir, &master, &hash, 1, Some(&info), &[put("b")]).unwrap();
+        let info = append(dir, &master, &hash, 1, None, None, &[put("a")])
+            .unwrap()
+            .0;
+        append(dir, &master, &hash, 1, Some(&info), None, &[put("b")]).unwrap();
 
         // Flip the last byte (part of the AEAD tag) of the first record.
         let mut bytes = std::fs::read(log_path(dir)).unwrap();
@@ -925,8 +1317,10 @@ mod tests {
         let master = Key::generate();
         let old_snapshot = b"old-snapshot";
         let hash = digest(old_snapshot);
-        let info = append(dir, &master, &hash, 4, None, &[put("a")]).unwrap().0;
-        append(dir, &master, &hash, 4, Some(&info), &[put("b")]).unwrap();
+        let info = append(dir, &master, &hash, 4, None, None, &[put("a")])
+            .unwrap()
+            .0;
+        append(dir, &master, &hash, 4, Some(&info), None, &[put("b")]).unwrap();
 
         let new_snapshot = encoded_snapshot(&master, 5);
         compact(dir, &master, &new_snapshot, 5).unwrap();
@@ -953,7 +1347,7 @@ mod tests {
         let old_snapshot = encoded_snapshot(&master, 1);
         fsutil::atomic_write(&manifest::path(dir), &old_snapshot).unwrap();
         let hash = digest(&old_snapshot);
-        append(dir, &master, &hash, 1, None, &[put("a")]).unwrap();
+        append(dir, &master, &hash, 1, None, None, &[put("a")]).unwrap();
 
         // Stage exactly what `compact` writes before its recovery steps run.
         let new_snapshot = encoded_snapshot(&master, 2);
@@ -1025,7 +1419,7 @@ mod tests {
         stage_compaction(dir, &master, &old_snapshot, &new_snapshot);
         // An old log with records is still the canonical log.
         let old_hash = digest(&old_snapshot);
-        append(dir, &master, &old_hash, 1, None, &[put("a")]).unwrap();
+        append(dir, &master, &old_hash, 1, None, None, &[put("a")]).unwrap();
         // Crash point: the snapshot was already promoted.
         fsutil::atomic_write(&manifest::path(dir), &new_snapshot).unwrap();
 
@@ -1061,7 +1455,7 @@ mod tests {
 
         // The installed log accepts new records under the same generation.
         let hash = digest(&new_snapshot);
-        append(dir, &master, &hash, 2, Some(&info), &[put("b")]).unwrap();
+        append(dir, &master, &hash, 2, Some(&info), None, &[put("b")]).unwrap();
         let (files, _) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.contains_key("b"));
     }
@@ -1088,7 +1482,7 @@ mod tests {
         let info = info.unwrap();
         assert_eq!(info.generation, 2);
         let hash = digest(&new_snapshot);
-        append(dir, &master, &hash, 2, Some(&info), &[put("a")]).unwrap();
+        append(dir, &master, &hash, 2, Some(&info), None, &[put("a")]).unwrap();
         let (files, _) = replay_all(dir, &master, &new_snapshot, 2).unwrap();
         assert!(files.contains_key("a"));
     }

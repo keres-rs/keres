@@ -17,6 +17,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deleting data.
 - Bound metadata reads for `vault.config`, recovery kits, and both recovery
   journals to fixed size limits before allocation.
+- Add an HMAC-authenticated rollback anchor (`d/.index.anchor`) and a stable
+  v5 manifest `vault_id`. Replay rejects a fully-framed final log record that
+  fails AEAD instead of silently truncating it, and deleting or replacing a
+  committed `.index.log` returns `Error::RollbackDetected`. Commits,
+  compaction, rotation, recovery, and migration update the anchor only after
+  the corresponding log/snapshot state is durable.
 
 ### Fixed
 
@@ -26,6 +32,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `VaultExists`, while an unrelated config-less index, index log, blobs, or
   recovery kit is still never overwritten. A failed initialization also locks
   the in-memory keystore so an unpersisted master key does not linger.
+- Manifest version 5 adds `vault_id` and is written on the first mutation of
+  older v3/v4 vaults, even when the logical index is unchanged. Whole-vault
+  rollback including the in-vault anchor remains a documented limitation.
 
 ## [0.9.1] - 2026-12-26
 

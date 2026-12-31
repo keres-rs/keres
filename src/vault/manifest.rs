@@ -11,6 +11,8 @@
 //!   chunk section, with a size limit on the complete encrypted snapshot.
 //! * `d/.index.log` — an append-only log of encrypted mutation batches that
 //!   extend the snapshot (see [`super::index_log`]).
+//! * `d/.index.anchor` — an authenticated tuple of the committed generation,
+//!   record count, and log id, used to detect deletion and rollback.
 //!
 //! [`load`] decodes the snapshot and replays the log; [`save`] computes a diff
 //! against the current index, appends one authenticated batch, and compacts
@@ -38,7 +40,10 @@ const HASH_LEN: usize = 32;
 const MAX_MANIFEST_LEN: u64 = 64 * 1024 * 1024;
 
 /// Current manifest schema version (inside the authenticated payload).
-pub(crate) const MANIFEST_VERSION: u32 = 4;
+pub(crate) const MANIFEST_VERSION: u32 = 5;
+
+/// Vault identifier length stored in v5 snapshots and the rollback anchor.
+pub(crate) const VAULT_ID_LEN: usize = 16;
 
 /// Manifest version written before entry mode/mtime existed.
 const MANIFEST_VERSION_PRE_METADATA: u32 = 3;
@@ -151,6 +156,9 @@ pub(crate) type ManifestMap = BTreeMap<String, EntryMetadata>;
 #[derive(Serialize, Deserialize)]
 struct ManifestFile<Files> {
     version: u32,
+    /// Stable random identifier for this vault, fixed at v5 upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_id: Option<String>,
     /// Monotonic index generation, authenticated inside the snapshot.
     ///
     /// Pre-generation v3 snapshots deserialize as `0`; the first compaction
@@ -179,6 +187,7 @@ pub(crate) fn next_path(vault_dir: &Path) -> std::path::PathBuf {
 /// A decoded snapshot plus its authenticated generation.
 pub(crate) struct Snapshot {
     files: ManifestMap,
+    vault_id: Option<[u8; VAULT_ID_LEN]>,
     generation: u64,
     padding: Padding,
     /// Snapshot schema version, used to force an upgrade on the next write.
@@ -191,10 +200,12 @@ pub(crate) enum ManifestContents {
     /// carry no stable ID.
     V2(ManifestMap),
     /// Current index: every entry carries a stable random ID; v4 adds optional
-    /// mode/mtime fields.
+    /// mode/mtime fields and v5 binds a stable vault identifier.
     Current {
         /// Full index.
         files: ManifestMap,
+        /// Stable vault identifier (present from v5 onward).
+        vault_id: Option<[u8; VAULT_ID_LEN]>,
         /// Authenticated generation.
         generation: u64,
         /// Authenticated size-padding policy.
@@ -214,21 +225,12 @@ pub(crate) fn load(vault_dir: &Path, master: &Key) -> Result<ManifestMap> {
     Ok(load_with_padding(vault_dir, master)?.0)
 }
 
-/// Loads the manifest together with its authenticated size-padding policy.
-pub(crate) fn load_with_padding(vault_dir: &Path, master: &Key) -> Result<(ManifestMap, Padding)> {
-    let (mut snapshot, snapshot_sha256) = load_snapshot(vault_dir, master)?;
-    index_log::replay(
-        vault_dir,
-        master,
-        &mut snapshot.files,
-        Some(&snapshot_sha256),
-        snapshot.generation,
-    )?;
-    Ok((snapshot.files, snapshot.padding))
-}
-
-/// Returns the current authenticated index version (generation + record count).
-pub(crate) fn current_version(vault_dir: &Path, master: &Key) -> Result<(u64, u64)> {
+/// Loads and authenticates the snapshot, replays the log, and verifies the
+/// rollback anchor. Returns the snapshot, its hash, and log metadata.
+fn load_index(
+    vault_dir: &Path,
+    master: &Key,
+) -> Result<(Snapshot, [u8; HASH_LEN], Option<index_log::LogInfo>)> {
     let (mut snapshot, snapshot_sha256) = load_snapshot(vault_dir, master)?;
     let log = index_log::replay(
         vault_dir,
@@ -237,6 +239,34 @@ pub(crate) fn current_version(vault_dir: &Path, master: &Key) -> Result<(u64, u6
         Some(&snapshot_sha256),
         snapshot.generation,
     )?;
+    index_log::verify_anchor(
+        vault_dir,
+        master,
+        snapshot.vault_id,
+        snapshot.generation,
+        log.as_ref(),
+    )?;
+    Ok((snapshot, snapshot_sha256, log))
+}
+
+/// Loads the manifest together with its authenticated size-padding policy.
+pub(crate) fn load_with_padding(vault_dir: &Path, master: &Key) -> Result<(ManifestMap, Padding)> {
+    let (snapshot, _, _) = load_index(vault_dir, master)?;
+    Ok((snapshot.files, snapshot.padding))
+}
+
+/// Loads the manifest together with its padding policy and stable vault id.
+pub(crate) fn load_with_vault_id(
+    vault_dir: &Path,
+    master: &Key,
+) -> Result<(ManifestMap, Padding, Option<[u8; VAULT_ID_LEN]>)> {
+    let (snapshot, _, _) = load_index(vault_dir, master)?;
+    Ok((snapshot.files, snapshot.padding, snapshot.vault_id))
+}
+
+/// Returns the current authenticated index version (generation + record count).
+pub(crate) fn current_version(vault_dir: &Path, master: &Key) -> Result<(u64, u64)> {
+    let (snapshot, _, log) = load_index(vault_dir, master)?;
     let records = log.map(|info| info.next_index).unwrap_or(0);
     Ok((snapshot.generation, records))
 }
@@ -258,8 +288,19 @@ pub(crate) fn snapshot_file_digest(path: &Path) -> Result<Option<[u8; HASH_LEN]>
 pub(crate) fn init(vault_dir: &Path, master: &Key, padding: Padding) -> Result<()> {
     padding.validate()?;
     index_log::remove_all(vault_dir)?;
-    let blob = encode(&ManifestMap::new(), master, 1, padding)?;
-    fsutil::atomic_write(&path(vault_dir), &blob)
+    let vault_id = new_vault_id();
+    let blob = encode_with_vault_id(&ManifestMap::new(), master, 1, padding, vault_id)?;
+    fsutil::atomic_write(&path(vault_dir), &blob)?;
+    index_log::write_anchor(
+        vault_dir,
+        master,
+        &index_log::AnchorTarget {
+            vault_id,
+            generation: 1,
+            records: 0,
+            log_id: None,
+        },
+    )
 }
 
 /// Reads and decodes the snapshot, returning its hash for log binding.
@@ -299,11 +340,13 @@ fn decode_snapshot(bytes: &[u8], master: &Key) -> Result<Snapshot> {
         ManifestContents::V2(_) => Err(Error::MigrationRequired),
         ManifestContents::Current {
             files,
+            vault_id,
             generation,
             padding,
             version,
         } => Ok(Snapshot {
             files,
+            vault_id,
             generation,
             padding,
             version,
@@ -325,6 +368,28 @@ pub(crate) fn authentic_snapshot_hash(path: &Path, master: &Key) -> Option<[u8; 
     }
     decode_snapshot(&bytes, master).ok()?;
     Some(index_log::digest(&bytes))
+}
+
+/// Decodes an authenticated snapshot and returns its vault id and generation.
+///
+/// Legacy v3/v4 snapshots have no vault id and return `None`.
+pub(crate) fn snapshot_identity(
+    bytes: &[u8],
+    master: &Key,
+) -> Result<Option<([u8; VAULT_ID_LEN], u64)>> {
+    let snapshot = decode_snapshot(bytes, master)?;
+    Ok(snapshot
+        .vault_id
+        .map(|vault_id| (vault_id, snapshot.generation)))
+}
+
+/// Reads a snapshot from `path` and returns its vault id and generation.
+pub(crate) fn snapshot_file_identity(
+    path: &Path,
+    master: &Key,
+) -> Result<Option<([u8; VAULT_ID_LEN], u64)>> {
+    let bytes = fsutil::read_bounded(path, MAX_MANIFEST_LEN)?.ok_or(Error::InvalidVault)?;
+    snapshot_identity(&bytes, master)
 }
 
 /// Loads a legacy manifest for the one-way upgrade path.
@@ -377,25 +442,25 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
         // Legacy entries deserialize with an empty `id`; migration allocates
         // fresh IDs rather than trusting anything on disk.
         2 => Ok(ManifestContents::V2(manifest.files)),
-        version if version == MANIFEST_VERSION_PRE_METADATA || version == MANIFEST_VERSION => {
-            if manifest.files.values().any(|entry| entry.id.is_empty()) {
+        version if version == MANIFEST_VERSION_PRE_METADATA || version == MANIFEST_VERSION - 1 => {
+            if manifest.vault_id.is_some() {
                 return Err(Error::InvalidVault);
             }
-            if manifest.files.values().any(|entry| {
-                entry.content_hash.as_ref().is_some_and(|hash| {
-                    hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            }) {
-                return Err(Error::InvalidVault);
-            }
-            if manifest.files.values().any(|entry| {
-                entry.mode.is_some_and(|mode| mode > 0o777)
-                    || entry.modified.is_some_and(|time| !time.is_valid())
-            }) {
-                return Err(Error::InvalidVault);
-            }
+            validate_current_entries(&manifest.files)?;
             Ok(ManifestContents::Current {
                 files: manifest.files,
+                vault_id: None,
+                generation: manifest.generation,
+                padding: manifest.padding,
+                version,
+            })
+        }
+        version if version == MANIFEST_VERSION => {
+            let vault_id = parse_vault_id(manifest.vault_id.as_deref())?;
+            validate_current_entries(&manifest.files)?;
+            Ok(ManifestContents::Current {
+                files: manifest.files,
+                vault_id: Some(vault_id),
                 generation: manifest.generation,
                 padding: manifest.padding,
                 version,
@@ -403,6 +468,50 @@ fn decode_contents(bytes: &[u8], master: &Key) -> Result<ManifestContents> {
         }
         other => Err(Error::UnsupportedVersion(other)),
     }
+}
+
+/// Formats a vault identifier as lowercase hex.
+fn format_vault_id(vault_id: [u8; VAULT_ID_LEN]) -> String {
+    vault_id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Parses a 32-character lowercase/uppercase hex vault identifier.
+fn parse_vault_id(value: Option<&str>) -> Result<[u8; VAULT_ID_LEN]> {
+    let value = value.ok_or(Error::InvalidVault)?;
+    if value.len() != VAULT_ID_LEN * 2 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidVault);
+    }
+    let mut vault_id = [0u8; VAULT_ID_LEN];
+    for (index, slot) in vault_id.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| Error::InvalidVault)?;
+    }
+    if vault_id == [0u8; VAULT_ID_LEN] {
+        return Err(Error::InvalidVault);
+    }
+    Ok(vault_id)
+}
+
+/// Validates entry invariants shared by all current-schema snapshots.
+fn validate_current_entries(files: &ManifestMap) -> Result<()> {
+    if files.values().any(|entry| entry.id.is_empty()) {
+        return Err(Error::InvalidVault);
+    }
+    if files.values().any(|entry| {
+        entry
+            .content_hash
+            .as_ref()
+            .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        return Err(Error::InvalidVault);
+    }
+    if files.values().any(|entry| {
+        entry.mode.is_some_and(|mode| mode > 0o777)
+            || entry.modified.is_some_and(|time| !time.is_valid())
+    }) {
+        return Err(Error::InvalidVault);
+    }
+    Ok(())
 }
 
 /// Commits `files` to the index.
@@ -435,27 +544,33 @@ fn save_with_limit(
     lock: VaultLock,
 ) -> Result<(u64, u64)> {
     padding.validate()?;
-    let (mut snapshot, snapshot_sha256) = match load_snapshot(vault_dir, master) {
+    let (snapshot, snapshot_sha256, log) = match load_index(vault_dir, master) {
         Ok(state) => state,
         Err(Error::MigrationRequired) => {
             // The legacy index is replaced wholesale; never try to merge with
             // records that belong to another schema.
-            let blob = encode_with_limit(files, master, 1, padding, max_len)?;
+            let vault_id = new_vault_id();
+            let blob = encode_with_limit_vault_id(files, master, 1, padding, vault_id, max_len)?;
             index_log::flush_pending(vault_dir)?;
             index_log::remove_all(vault_dir)?;
+            // Anchor before the snapshot: if this crashes, the legacy v2
+            // snapshot still reports MigrationRequired and a retry overwrites
+            // both. The reverse order would expose a v5 snapshot with no anchor.
+            index_log::write_anchor(
+                vault_dir,
+                master,
+                &index_log::AnchorTarget {
+                    vault_id,
+                    generation: 1,
+                    records: 0,
+                    log_id: None,
+                },
+            )?;
             fsutil::atomic_write(&path(vault_dir), &blob)?;
             return Ok((1, 0));
         }
         Err(e) => return Err(e),
     };
-
-    let log = index_log::replay(
-        vault_dir,
-        master,
-        &mut snapshot.files,
-        Some(&snapshot_sha256),
-        snapshot.generation,
-    )?;
 
     let records = log.as_ref().map_or(0, |info| info.next_index);
     // A snapshot from an older schema is rewritten on the first write, even if
@@ -472,6 +587,7 @@ fn save_with_limit(
     let generation = log
         .as_ref()
         .map_or(snapshot.generation, |info| info.generation);
+    let vault_id = snapshot.vault_id.unwrap_or_else(new_vault_id);
 
     // A policy or schema change cannot ride the mutation log: both live only
     // in the snapshot, so force a fresh snapshot. Routine log growth compacts
@@ -479,7 +595,8 @@ fn save_with_limit(
     let policy_changed = snapshot.padding != padding;
     if policy_changed || schema_outdated || log.as_ref().is_some_and(|info| info.should_compact()) {
         let generation = generation.saturating_add(1);
-        let blob = encode_with_limit(files, master, generation, padding, max_len)?;
+        let blob =
+            encode_with_limit_vault_id(files, master, generation, padding, vault_id, max_len)?;
         index_log::compact(vault_dir, master, &blob, generation)?;
         return Ok((generation, 0));
     }
@@ -499,6 +616,7 @@ fn save_with_limit(
         &snapshot_sha256,
         generation,
         log.as_ref(),
+        Some(vault_id),
         &ops,
     )?;
     let version = (info.generation, info.next_index);
@@ -516,21 +634,15 @@ fn save_with_limit(
 /// must hold the exclusive vault lock.
 pub(crate) fn set_padding(vault_dir: &Path, master: &Key, padding: Padding) -> Result<()> {
     padding.validate()?;
-    let (mut snapshot, snapshot_sha256) = load_snapshot(vault_dir, master)?;
-    index_log::replay(
-        vault_dir,
-        master,
-        &mut snapshot.files,
-        Some(&snapshot_sha256),
-        snapshot.generation,
-    )?;
+    let (snapshot, _, _) = load_index(vault_dir, master)?;
 
     if snapshot.padding == padding {
         return Ok(());
     }
 
     let generation = snapshot.generation.saturating_add(1);
-    let blob = encode(&snapshot.files, master, generation, padding)?;
+    let vault_id = snapshot.vault_id.unwrap_or_else(new_vault_id);
+    let blob = encode_with_vault_id(&snapshot.files, master, generation, padding, vault_id)?;
     index_log::compact(vault_dir, master, &blob, generation)
 }
 
@@ -558,22 +670,50 @@ fn diff(old: &ManifestMap, new: &ManifestMap) -> Vec<LogOp> {
 /// Deep rotation writes the encoded bytes to a staging path before swapping
 /// them in, so the same encoder is shared with [`save`]. `generation` is
 /// stored inside the authenticated JSON.
+#[cfg(test)]
 pub(crate) fn encode(
     files: &ManifestMap,
     master: &Key,
     generation: u64,
     padding: Padding,
 ) -> Result<Vec<u8>> {
-    encode_with_limit(files, master, generation, padding, MAX_MANIFEST_LEN)
+    encode_with_vault_id(files, master, generation, padding, new_vault_id())
+}
+
+/// Generates a fresh random vault identifier.
+pub(crate) fn new_vault_id() -> [u8; VAULT_ID_LEN] {
+    let mut vault_id = [0u8; VAULT_ID_LEN];
+    crypto::fill_random(&mut vault_id);
+    vault_id
+}
+
+/// Encodes a snapshot carrying an existing (or freshly assigned) vault id.
+pub(crate) fn encode_with_vault_id(
+    files: &ManifestMap,
+    master: &Key,
+    generation: u64,
+    padding: Padding,
+    vault_id: [u8; VAULT_ID_LEN],
+) -> Result<Vec<u8>> {
+    encode_with_limit_vault_id(
+        files,
+        master,
+        generation,
+        padding,
+        vault_id,
+        MAX_MANIFEST_LEN,
+    )
 }
 
 fn snapshot_file(
     files: &ManifestMap,
     generation: u64,
     padding: Padding,
+    vault_id: Option<[u8; VAULT_ID_LEN]>,
 ) -> ManifestFile<&ManifestMap> {
     ManifestFile {
         version: MANIFEST_VERSION,
+        vault_id: vault_id.map(format_vault_id),
         generation,
         padding,
         files,
@@ -598,8 +738,11 @@ impl Write for CountBytes {
 /// allocating a second copy of the index.
 fn snapshot_encoded_len(files: &ManifestMap, generation: u64, padding: Padding) -> Result<u64> {
     let mut json = CountBytes::default();
-    serde_json::to_writer(&mut json, &snapshot_file(files, generation, padding))
-        .map_err(|_| Error::Encryption)?;
+    serde_json::to_writer(
+        &mut json,
+        &snapshot_file(files, generation, padding, Some([0u8; VAULT_ID_LEN])),
+    )
+    .map_err(|_| Error::Encryption)?;
     let chunk_count = json.0.div_ceil(crate::stream::CHUNK_SIZE as u64);
     let mut trailer = CountBytes::default();
     serde_json::to_writer(
@@ -635,6 +778,7 @@ fn ensure_snapshot_fits(len: u64, max_len: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn encode_with_limit(
     files: &ManifestMap,
     master: &Key,
@@ -642,7 +786,18 @@ fn encode_with_limit(
     padding: Padding,
     max_len: u64,
 ) -> Result<Vec<u8>> {
-    let manifest = snapshot_file(files, generation, padding);
+    encode_with_limit_vault_id(files, master, generation, padding, new_vault_id(), max_len)
+}
+
+fn encode_with_limit_vault_id(
+    files: &ManifestMap,
+    master: &Key,
+    generation: u64,
+    padding: Padding,
+    vault_id: [u8; VAULT_ID_LEN],
+    max_len: u64,
+) -> Result<Vec<u8>> {
+    let manifest = snapshot_file(files, generation, padding, Some(vault_id));
     let json = Zeroizing::new(serde_json::to_vec(&manifest).map_err(|_| Error::Encryption)?);
     ensure_snapshot_fits(json.len() as u64, max_len)?;
 
@@ -862,6 +1017,7 @@ mod tests {
     ) -> Vec<u8> {
         let manifest = ManifestFile {
             version,
+            vault_id: None,
             generation,
             padding,
             files,
@@ -895,7 +1051,7 @@ mod tests {
         let master = Key::generate();
         init(dir, &master, Padding::None).unwrap();
 
-        // Replace the fresh v4 snapshot with an otherwise-equivalent v3 one.
+        // Replace the fresh v5 snapshot with an otherwise-equivalent v3 one.
         let files = ManifestMap::new();
         let legacy = encode_at_version(&files, &master, 1, Padding::None, 3);
         fsutil::atomic_write(&path(dir), &legacy).unwrap();
@@ -904,9 +1060,9 @@ mod tests {
             MANIFEST_VERSION_PRE_METADATA
         );
 
-        // A no-op save still rewrites the snapshot so the vault advertises v4
+        // A no-op save still rewrites the snapshot so the vault advertises v5
         // before any binary writes; this is what stops an older build from
-        // appending entries that silently drop mode/mtime.
+        // appending entries that silently drop metadata or the vault id.
         save(
             dir,
             &files,

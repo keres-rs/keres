@@ -1,137 +1,116 @@
 # Rollback detection
 
-> Status: **design note, not implemented.** This page records the threat, the
-> options considered, and a proposed opt-in design. Nothing here is a current
-> security guarantee.
+> Status: **partially implemented.** Every v5 vault carries an authenticated
+> in-vault rollback anchor that detects log deletion, log substitution, and
+> truncation of committed records. Detecting a coherent rollback of the whole
+> vault directory requires an anchor outside the attacker's write scope and
+> remains future work.
 
 ## The gap
 
-An attacker with write access to a vault directory can replace it with an
-older, internally valid copy: the same `vault.config`, a snapshot and log that
-were once committed, and the blobs those records reference. Every AEAD tag,
-size check, and content hash still verifies. The vault is authentic but stale,
-and deleting newer entries or restoring a revoked password becomes invisible.
+An attacker with write access to a vault directory could otherwise remove
+`d/.index.log`, truncate its committed tail, or replace an index state with an
+older internally valid copy while leaving every AEAD tag, size check, and
+content hash intact. The vault would be authentic but stale, silently losing
+entries or reverting a revoked credential.
 
 Keres already authenticates a monotonic `generation` in each snapshot and binds
-the log header to it. That makes an *in-place* swap of one snapshot for another
-unambiguous, but it cannot help when the attacker rolls back the generation
-together with the rest of the directory. Without state outside the attacker's
-write scope there is nothing to compare against.
+the log header to it. Manifest version 5 adds a random 128-bit `vault_id`, and
+`d/.index.anchor` records the committed `(vault_id, generation, records,
+log_id)` tuple under an HMAC-SHA256 tag derived from the vault master key.
+This detects state changes that leave the anchor ahead of, or inconsistent
+with, the recovered index without requiring any state outside the vault.
 
-Detection, not prevention, is the realistic goal:
+## Implemented anchor
 
-- with a trusted external anchor, Keres can notice that the vault is older than
-  the newest state it has seen;
-- without one, a rollback is indistinguishable from restoring a backup, which
-  is a legitimate operation.
-
-## Proposed design
-
-An optional, per-vault **rollback anchor** stored outside the vault directory.
-Likely locations, in order of strength:
-
-1. a hardware monotonic counter or TPM NV index;
-2. the OS keychain / credential store;
-3. a path the embedding application controls, ideally on different media with
-   different permissions from the vault.
-
-The anchor holds only public metadata:
+`d/.index.anchor` is a small bounded JSON file containing only public metadata
+plus its MAC:
 
 ```text
-vault_id       128-bit random identifier, fixed at init
-generation     authenticated snapshot generation
-records        number of log records on top of that snapshot
-log_id         identifier of the current log, if any
-mac            HMAC-SHA-256 over the fields above
+version         anchor schema version (1)
+vault_id        random 128-bit identifier stored in the v5 snapshot
+generation      authenticated snapshot generation
+records         number of log records on top of that snapshot
+log_id          identifier of the active log, or absent before the first write
+mac             HMAC-SHA-256 over the fields above
 ```
 
 The MAC key is derived from the vault master:
-`HKDF(master, "keres-rollback-anchor-v1")`. The anchor never contains the
-master, a password, or plaintext entry data. It is written with the same
-atomic temp + `sync_all` + `rename` + `sync_dir` discipline as the vault
-metadata and restricted to the owner.
+`HKDF(master, "keres-rollback-anchor-salt-v1", "keres-rollback-anchor-v1")`.
+The anchor never contains the master key, a password, or plaintext entry data.
+It is written with the same atomic temp + `sync_all` + `rename` + `sync_dir`
+discipline as other vault metadata and restricted to the owner.
 
 Ordering of an ordinary commit:
 
-1. append the log record and make it durable (the group-commit barrier);
-2. update the anchor to the new `(generation, records, log_id)` and make it
-   durable;
-3. return success.
+1. append the log record under the exclusive lock;
+2. in the group-commit barrier, `sync_data` the log to make the record durable;
+3. atomically write the anchor for the new `(generation, records, log_id)`
+   before releasing the lock and acknowledging the commit.
 
-On open, after the master is unwrapped and the index authenticates:
+Compaction, rotation, and migration flush pending group commits (including the
+anchor update) and advance the anchor before removing their recovery journal.
+`init` creates the initial snapshot and matching anchor before committing the
+config.
 
-- if the anchor is absent and the feature was requested, fail closed;
-- if the anchor's `vault_id` does not match, fail with a rollback/cross-vault
-  error (a copied vault must not silently adopt another anchor);
-- if the on-disk `(generation, records)` is **older** than the anchor's tuple,
-  fail with a new `Error::RollbackDetected` variant;
-- if it is newer, the previous process crashed between commit and anchor
-  update. Accept the state and refresh the anchor;
-- if it is equal but `log_id` differs, the log was replaced without an anchor
-  update; fail closed.
+On load, after the snapshot authenticates and the log replays:
 
-Comparing `(generation, records)` lexicographically covers both snapshot
-compaction (generation advances) and ordinary appends (record count advances).
-A rollback to an earlier snapshot necessarily lowers the tuple. Record count
-alone is not enough because compaction resets it.
+- a missing anchor for a v5 snapshot is `Error::RollbackDetected`;
+- a mismatched `vault_id`, a tuple older than the anchor, or a different
+  `log_id` for the same tuple is `Error::RollbackDetected`;
+- a missing `.index.log` when the anchor records one is
+  `Error::RollbackDetected` (a fresh vault with no log yet has a matching
+  no-log anchor);
+- if the replayed state is **newer** than the anchor, a crash happened between
+  log durability and the anchor update. The state is accepted and the anchor
+  is refreshed;
+- if the anchor is corrupt or fails its MAC, loading fails with
+  `Authentication`/`InvalidVault`.
 
-## Failure modes
+Log replay itself is strict about the final record. A short trailing write is
+an interrupted append and is ignored (then truncated by the next append), but
+a fully-framed final record that fails AEAD is `Authentication` and is never
+silently dropped. If that record was committed, the anchor also records it;
+replacing it by an older committed prefix is `RollbackDetected`.
 
-- **Anchor is also writable by the attacker.** Detection fails. The design is
-  only as strong as the anchor's isolation.
-- **Anchor is lost or corrupted.** Operators must choose between fail-closed
-  (safest, but a lost keychain entry bricks the vault until an explicit
-  recovery command) and a warning + re-anchor. The default should be
-  fail-closed for vaults that opted in.
-- **Crash between commit and anchor update.** The vault is newer than the
-  anchor; this is accepted and the anchor is refreshed. The reverse ordering
-  (anchor first) would let a crash create a false rollback, so it is not used.
-- **Rollback of the anchor and the vault together.** Undetectable, by
-  definition.
-- **Restoring a backup.** A deliberate restore trips the check until the
-  operator confirms it with an explicit `re-anchor` operation. The confirmation
-  must be authenticated with the master key (unlock first) and logged.
+Legacy v3/v4 snapshots lack a `vault_id` and are migrated to v5 (with an
+anchor) on their next write.
 
-## What it does not do
+## Remaining limits
 
-- It does not prevent rollback; it only detects a state older than the anchor.
-- It does not hide *which* version was restored, and it does not detect
-  rollback within a state that never updated the anchor (for example, a vault
-  used only on a machine that cannot reach the anchor).
-- It is not a replacement for backups, audit logs, or the
-  [erasure](./operations.md) semantics of `keres erase`.
-- It cannot detect an attacker who can also write the anchor.
+- **Whole-directory rollback.** The anchor lives inside the vault directory.
+  An attacker who restores an older coherent snapshot, log, and anchor together
+  recreates a state that is internally consistent and undetectable. The same
+  is true for a legitimate backup restore.
+- **Anchor loss or tampering.** Loss or corruption fails closed for v5 vaults;
+  there is no bypass or automatic re-anchor command yet.
+- **Crash window.** A crash after the log is durable but before the anchor is
+  updated leaves the log newer than the anchor. This is indistinguishable from
+  a newer committed state and is accepted and re-anchored on load. The reverse
+  ordering (anchor before log durability) is never used because it would turn
+  a crash into a false rollback.
+- **Uncommitted tail.** A short trailing write from a crash is ignored by
+  design. A committed record is protected by the anchor.
 
-## API and format impact
+## External anchor (future work)
 
-- `VaultOptions::rollback_anchor(path)` opt-in, plus a `rollback: RollbackPolicy`
-  (`Off`, `RequireAnchor`, `WarnOnly`) for recovery workflows.
-- A new non-exhaustive `Error::RollbackDetected { .. }` that carries no
-  attacker-controlled detail beyond a redacted version hint.
-- No change to the container or manifest format: `vault_id` and the anchor
-  tuple live in the authenticated snapshot (or are derived from it) and in the
-  external file. A future format freeze must include `vault_id` if this ships.
-- `keres verify --anchor <path>` to check an offline copy before restoring it.
+To detect coherent whole-directory rollback, the same tuple can later be
+mirrored outside the vault directory in a hardware monotonic counter/TPM NV
+index, the OS keychain, or an application-controlled path on separate media.
+Without state outside the attacker's write scope, Keres cannot tell a rollback
+from restoring a backup, so any future external-anchor API must make the
+fail-closed/re-anchor policy explicit.
 
-## Testing plan
+## Testing
 
-- Restore an older directory copy and assert open fails once the anchor is
-  newer.
-- Crash between commit and anchor update; assert the next open accepts and
-  refreshes.
-- Missing anchor under `RequireAnchor`; corrupt anchor; wrong `vault_id`.
-- Concurrent writers: the anchor update must be serialized under the same
-  commit discipline as the log, including the group-commit barrier.
-- Rotation and migration must update the anchor in the same transaction; a
-  crash before the anchor update must converge on the new tuple.
-- Property test: for any sequence of commits and copies, the anchor only ever
-  moves forward.
+The test suite covers:
 
-## Recommendation
-
-Keep this out of 0.9.0. It needs an external-state UX (where to put the anchor,
-what happens when it is lost), a new error surface, and a reviewed ordering
-argument. The detection benefit is real for the common "attacker can write the
-vault directory but not the OS keychain" case, but it is easy to overstate:
-without an anchor outside the attacker's reach, Keres cannot tell a rollback
-from a restore.
+- a full-sized final record that fails AEAD is rejected and not truncated;
+- deleting the log after a commit or compaction returns `RollbackDetected`;
+- restoring an older snapshot/log pair while keeping the newer anchor returns
+  `RollbackDetected`;
+- replacing the log id for the same record count is detected;
+- a newer log with a stale anchor is accepted and refreshes the anchor;
+- missing or tampered anchors fail closed;
+- crash-injection at every checkpoint, including anchor writes, during init,
+  commits, compaction, rotation, recovery, and migration.
