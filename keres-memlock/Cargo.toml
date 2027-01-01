@@ -21,7 +21,7 @@ name = "keres_memlock"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Memory"] }
 
 [lints.rust]
 missing_docs = "deny"
