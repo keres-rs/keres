@@ -18,7 +18,7 @@
   <a href="https://docs.rs/keres"><img src="https://docs.rs/keres/badge.svg" alt="Docs.rs"></a>
   <a href="https://github.com/keres-rs/keres/tags"><img src="https://img.shields.io/github/v/tag/keres-rs/keres?include_prereleases&sort=semver" alt="GitHub Tag"></a>
   <a href="https://crates.io/crates/keres"><img src="https://img.shields.io/crates/v/keres.svg" alt="Keres Crate"></a>
-  <a href="https://github.com/yashsio/aether/releases"><img src="https://img.shields.io/github/downloads/yashsio/aether/total" alt="Downloads"></a>
+  <a href="https://github.com/keres-rs/keres/releases"><img src="https://img.shields.io/github/downloads/keres-rs/keres/total" alt="Downloads"></a>
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="https://github.com/Keres-rs/keres/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.85-blue.svg" alt="MSRV"></a>
 
