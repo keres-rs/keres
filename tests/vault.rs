@@ -587,6 +587,131 @@ fn mutations_are_journaled_in_the_index_log() {
 }
 
 #[test]
+fn full_sized_corrupt_final_log_record_is_rejected_without_truncation() {
+    let (dir, mut v) = make_vault("badfinal");
+    let src = dir.path().join("a.txt");
+    std::fs::write(&src, b"alpha").unwrap();
+    v.add(&src, None).unwrap();
+
+    let log_path = v.path().join("d").join(".index.log");
+    let mut corrupted = std::fs::read(&log_path).unwrap();
+    *corrupted.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&log_path, &corrupted).unwrap();
+
+    // A complete framed record that fails AEAD is tampering, not a torn tail.
+    assert!(matches!(v.list(), Err(Error::Authentication)));
+    assert_eq!(std::fs::read(&log_path).unwrap(), corrupted);
+
+    // A mutation must not "repair" the log by truncating that record either.
+    let b = dir.path().join("b.txt");
+    std::fs::write(&b, b"beta").unwrap();
+    assert!(matches!(v.add(&b, None), Err(Error::Authentication)));
+    assert_eq!(std::fs::read(&log_path).unwrap(), corrupted);
+}
+
+#[test]
+fn missing_index_log_is_rejected_when_commits_expected_it() {
+    let (dir, mut v) = make_vault("missinglog");
+    let src = dir.path().join("a.txt");
+    std::fs::write(&src, b"alpha").unwrap();
+    v.add(&src, None).unwrap();
+
+    let log_path = v.path().join("d").join(".index.log");
+    std::fs::remove_file(&log_path).unwrap();
+    assert!(matches!(v.list(), Err(Error::RollbackDetected)));
+    assert!(matches!(v.version(), Err(Error::RollbackDetected)));
+
+    // A fresh vault's absent log is expected; after compaction the empty log
+    // is part of the committed state and deleting it is detected too.
+    let (_d2, mut compacted) = make_vault("missingcompactlog");
+    compacted.set_padding(Padding::Adaptive).unwrap();
+    assert!(compacted.version().is_ok());
+    std::fs::remove_file(compacted.path().join("d").join(".index.log")).unwrap();
+    assert!(matches!(compacted.list(), Err(Error::RollbackDetected)));
+}
+
+#[test]
+fn compacted_snapshot_and_log_cannot_be_rolled_back_together() {
+    let (dir, mut v) = make_vault("compactrollback");
+    let src = dir.path().join("a.txt");
+    std::fs::write(&src, b"alpha").unwrap();
+    v.add(&src, None).unwrap();
+    let data = v.path().join("d");
+    let old_snapshot = std::fs::read(data.join(".manifest.enc")).unwrap();
+    let old_log = std::fs::read(data.join(".index.log")).unwrap();
+
+    // Force compaction to generation 2 and an empty log.
+    v.set_padding(Padding::Adaptive).unwrap();
+    assert_eq!(v.version().unwrap().generation, 2);
+
+    // Restoring the complete pre-compaction snapshot/log pair while keeping
+    // the newer anchor lowers the authenticated generation and is rejected.
+    std::fs::write(data.join(".manifest.enc"), old_snapshot).unwrap();
+    std::fs::write(data.join(".index.log"), old_log).unwrap();
+    assert!(matches!(v.list(), Err(Error::RollbackDetected)));
+}
+
+#[test]
+fn missing_or_tampered_rollback_anchor_fails_closed() {
+    let (dir, mut v) = make_vault("anchor");
+    let src = dir.path().join("a.txt");
+    std::fs::write(&src, b"alpha").unwrap();
+    v.add(&src, None).unwrap();
+
+    let anchor_path = v.path().join("d").join(".index.anchor");
+    let original = std::fs::read(&anchor_path).unwrap();
+    std::fs::remove_file(&anchor_path).unwrap();
+    assert!(matches!(v.list(), Err(Error::RollbackDetected)));
+
+    let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    value["generation"] = serde_json::json!(99);
+    std::fs::write(&anchor_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(v.list(), Err(Error::Authentication)));
+}
+
+#[test]
+fn older_index_state_is_rejected_against_a_newer_anchor() {
+    let (dir, mut v) = make_vault("rollback");
+    let first = dir.path().join("first.txt");
+    std::fs::write(&first, b"first").unwrap();
+    v.add(&first, None).unwrap();
+    let data = v.path().join("d");
+    let old_snapshot = std::fs::read(data.join(".manifest.enc")).unwrap();
+    let old_log = std::fs::read(data.join(".index.log")).unwrap();
+
+    let second = dir.path().join("second.txt");
+    std::fs::write(&second, b"second").unwrap();
+    v.add(&second, None).unwrap();
+
+    // Put back the old snapshot/log pair while leaving the newer anchor.
+    std::fs::write(data.join(".manifest.enc"), old_snapshot).unwrap();
+    std::fs::write(data.join(".index.log"), old_log).unwrap();
+    assert!(matches!(v.list(), Err(Error::RollbackDetected)));
+}
+
+#[test]
+fn newer_log_accepted_when_anchor_update_was_interrupted() {
+    let (dir, mut v) = make_vault("anchorcrash");
+    let first = dir.path().join("first.txt");
+    std::fs::write(&first, b"first").unwrap();
+    v.add(&first, None).unwrap();
+    let anchor_path = v.path().join("d").join(".index.anchor");
+    let old_anchor = std::fs::read(&anchor_path).unwrap();
+
+    let second = dir.path().join("second.txt");
+    std::fs::write(&second, b"second").unwrap();
+    v.add(&second, None).unwrap();
+    let new_anchor = std::fs::read(&anchor_path).unwrap();
+    assert_ne!(old_anchor, new_anchor);
+
+    // Simulate a crash after the log was durable but before the anchor moved.
+    std::fs::write(&anchor_path, &old_anchor).unwrap();
+    let names: Vec<_> = v.list().unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, vec!["first.txt", "second.txt"]);
+    assert_eq!(std::fs::read(&anchor_path).unwrap(), new_anchor);
+}
+
+#[test]
 fn conditional_write_conflicts_on_stale_version() {
     let (dir, mut v) = make_vault("cond");
     let src = dir.path().join("a.txt");

@@ -26,7 +26,8 @@ keres 0.7.1
 
 `--password-file`, `--password-stdin`, and `--recipient-key` conflict. All are
 global and may be placed before or after the subcommand. Without an explicit
-source the CLI uses `KERES_PASSWORD`, then an interactive prompt.
+source the CLI uses `KERES_PASSWORD`, then an interactive prompt. Password and
+recipient-key files must be UTF-8 and at most 64 KiB.
 `--recipient-key` applies to `add`, `replace`, `rename`, `remove`, `list`,
 `extract`, `padding`, and `verify`. Commands that change credentials
 (`change-password`, `rotate`, `erase`, `migrate`, `keyslot`, `recovery`) and
@@ -37,7 +38,7 @@ single-file commands reject it.
 | Variable | Used by | Meaning |
 |---|---|---|
 | `KERES_HOME` | CLI | Base directory for vaults; vaults live in `$KERES_HOME/vaults/` |
-| `KERES_PASSWORD` | CLI | Password fallback when no explicit source is given |
+| `KERES_PASSWORD` | CLI | Password fallback when no explicit source is given; copied and removed from the CLI's environment at startup |
 | `HOME` / `USERPROFILE` | CLI | Default home directory when `KERES_HOME` is unset |
 
 An empty `KERES_HOME`, or an empty home directory, is an error rather than a

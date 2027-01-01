@@ -1,6 +1,12 @@
+use std::time::{Duration, Instant};
+
 use crate::theme::Kind;
 use crate::{files, passwords, state, vaults};
 use iced::Task;
+use zeroize::{Zeroize, Zeroizing};
+
+/// How long a copied secret stays on the system clipboard.
+const CLIPBOARD_CLEAR_AFTER: Duration = Duration::from_secs(30);
 
 // ------------------------------------------------------------------ pages ----
 
@@ -71,11 +77,13 @@ pub(crate) struct App {
     pub(crate) zoom: u16,
     /// Id of the main scroll container, used to reset scroll on navigation.
     pub(crate) scroll_id: iced::widget::Id,
+    /// When the current clipboard secret should be scrubbed.
+    clipboard_clear_at: Option<Instant>,
 
     pub(crate) vt_name: String,
-    pub(crate) vt_password: String,
-    pub(crate) vt_confirm_password: String,
-    pub(crate) vt_new_password: String,
+    pub(crate) vt_password: Zeroizing<String>,
+    pub(crate) vt_confirm_password: Zeroizing<String>,
+    pub(crate) vt_new_password: Zeroizing<String>,
     pub(crate) vt_status: PageStatus,
     pub(crate) vt_count: String,
     pub(crate) vt_entries: Vec<(String, String)>,
@@ -86,25 +94,25 @@ pub(crate) struct App {
     pub(crate) vt_kdf: vaults::KdfPreset,
     pub(crate) vt_rename_from: String,
     pub(crate) vt_rename_to: String,
-    pub(crate) vt_recovery_code: String,
-    pub(crate) vt_recovery_input: String,
-    pub(crate) vt_slot_password: String,
+    pub(crate) vt_recovery_code: Zeroizing<String>,
+    pub(crate) vt_recovery_input: Zeroizing<String>,
+    pub(crate) vt_slot_password: Zeroizing<String>,
     pub(crate) vt_slots: Vec<String>,
     pub(crate) vt_erase_name: String,
     pub(crate) vt_erase_confirm: String,
 
-    pub(crate) fl_password: String,
+    pub(crate) fl_password: Zeroizing<String>,
     pub(crate) fl_input: String,
     pub(crate) fl_output: String,
     pub(crate) fl_status: PageStatus,
 
-    pub(crate) pw_password: String,
+    pub(crate) pw_password: Zeroizing<String>,
     pub(crate) pw_status: PageStatus,
     pub(crate) pw_name: String,
     pub(crate) pw_user: String,
     pub(crate) pw_len: u8,
     pub(crate) pw_symbols: bool,
-    pub(crate) pw_generated: String,
+    pub(crate) pw_generated: Zeroizing<String>,
     pub(crate) pw_entries: Vec<(String, String, String)>,
 }
 
@@ -118,10 +126,11 @@ impl Default for App {
             notice: Vec::new(),
             zoom: crate::util::load_zoom(),
             scroll_id: iced::widget::Id::unique(),
+            clipboard_clear_at: None,
             vt_name: String::new(),
-            vt_password: String::new(),
-            vt_confirm_password: String::new(),
-            vt_new_password: String::new(),
+            vt_password: Zeroizing::new(String::new()),
+            vt_confirm_password: Zeroizing::new(String::new()),
+            vt_new_password: Zeroizing::new(String::new()),
             vt_status: PageStatus::default(),
             vt_count: String::new(),
             vt_entries: Vec::new(),
@@ -132,23 +141,23 @@ impl Default for App {
             vt_kdf: vaults::KdfPreset::default(),
             vt_rename_from: String::new(),
             vt_rename_to: String::new(),
-            vt_recovery_code: String::new(),
-            vt_recovery_input: String::new(),
-            vt_slot_password: String::new(),
+            vt_recovery_code: Zeroizing::new(String::new()),
+            vt_recovery_input: Zeroizing::new(String::new()),
+            vt_slot_password: Zeroizing::new(String::new()),
             vt_slots: Vec::new(),
             vt_erase_name: String::new(),
             vt_erase_confirm: String::new(),
-            fl_password: String::new(),
+            fl_password: Zeroizing::new(String::new()),
             fl_input: String::new(),
             fl_output: String::new(),
             fl_status: PageStatus::default(),
-            pw_password: String::new(),
+            pw_password: Zeroizing::new(String::new()),
             pw_status: PageStatus::default(),
             pw_name: String::new(),
             pw_user: String::new(),
             pw_len: 24,
             pw_symbols: true,
-            pw_generated: String::new(),
+            pw_generated: Zeroizing::new(String::new()),
             pw_entries: Vec::new(),
         }
     }
@@ -159,6 +168,7 @@ impl Default for App {
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Nav(Page),
+    ClipboardClear,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -220,7 +230,9 @@ pub(crate) enum Message {
 
 impl App {
     fn copy(&mut self, s: String) -> Task<Message> {
-        self.notice.push((true, "copied to clipboard".to_string()));
+        self.notice
+            .push((true, "copied to clipboard — clears in 30s".to_string()));
+        self.clipboard_clear_at = Some(Instant::now() + CLIPBOARD_CLEAR_AFTER);
         iced::clipboard::write(s)
     }
 
@@ -241,7 +253,7 @@ impl App {
     }
 
     pub(crate) fn subscription(&self) -> iced::Subscription<Message> {
-        iced::event::listen_with(|event, status, _window| {
+        let keyboard = iced::event::listen_with(|event, status, _window| {
             if status != iced::event::Status::Ignored {
                 return None;
             }
@@ -268,7 +280,13 @@ impl App {
                 }
                 _ => None,
             }
-        })
+        });
+        if self.clipboard_clear_at.is_some() {
+            let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::ClipboardClear);
+            iced::Subscription::batch([keyboard, tick])
+        } else {
+            keyboard
+        }
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
@@ -283,6 +301,15 @@ impl App {
                         y: Some(0.0),
                     },
                 );
+            }
+            Message::ClipboardClear => {
+                if let Some(deadline) = self.clipboard_clear_at {
+                    if Instant::now() >= deadline {
+                        self.clipboard_clear_at = None;
+                        self.notice.push((true, "clipboard cleared".to_string()));
+                        return iced::clipboard::write(String::new());
+                    }
+                }
             }
             Message::ZoomIn => {
                 self.zoom = (self.zoom + 10).min(300);
@@ -301,9 +328,9 @@ impl App {
                 self.vt_name = s;
                 self.vt_needs_migration = false;
             }
-            Message::VtPassword(s) => self.vt_password = s,
-            Message::VtConfirmPassword(s) => self.vt_confirm_password = s,
-            Message::VtNewPassword(s) => self.vt_new_password = s,
+            Message::VtPassword(s) => self.vt_password = Zeroizing::new(s),
+            Message::VtConfirmPassword(s) => self.vt_confirm_password = Zeroizing::new(s),
+            Message::VtNewPassword(s) => self.vt_new_password = Zeroizing::new(s),
             Message::VtPadding(p) => self.vt_padding = p,
             Message::VtKdf(k) => self.vt_kdf = k,
             Message::VtSelect(name) => {
@@ -321,8 +348,8 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_password.clear();
-                        self.vt_confirm_password.clear();
+                        self.vt_password.zeroize();
+                        self.vt_confirm_password.zeroize();
                         self.vt_needs_migration = false;
                         self.vaults_refresh();
                     }
@@ -336,7 +363,7 @@ impl App {
                 {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_password.clear();
+                        self.vt_password.zeroize();
                         self.vt_needs_migration = false;
                         self.vaults_refresh();
                     }
@@ -359,7 +386,7 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_password.clear();
+                        self.vt_password.zeroize();
                         self.vt_needs_migration = false;
                         self.vaults_refresh();
                     }
@@ -457,7 +484,7 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_new_password.clear();
+                        self.vt_new_password.zeroize();
                         self.vaults_refresh();
                     }
                     Err(e) => {
@@ -468,7 +495,7 @@ impl App {
             Message::VtCreateRecovery => {
                 match vaults::create_recovery_kit(&mut self.state.vaults, &self.vt_password) {
                     Ok(code) => {
-                        self.vt_recovery_code = code;
+                        self.vt_recovery_code = Zeroizing::new(code);
                         self.vt_status = PageStatus::ok(
                             "Recovery kit created — copy the code somewhere offline",
                         );
@@ -481,10 +508,10 @@ impl App {
             }
             Message::VtCopyRecovery => {
                 if !self.vt_recovery_code.is_empty() {
-                    return self.copy(self.vt_recovery_code.clone());
+                    return self.copy(self.vt_recovery_code.to_string());
                 }
             }
-            Message::VtRecoveryInput(s) => self.vt_recovery_input = s,
+            Message::VtRecoveryInput(s) => self.vt_recovery_input = Zeroizing::new(s),
             Message::VtRecover => {
                 match vaults::recover_vault(
                     &mut self.state.vaults,
@@ -494,8 +521,8 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_recovery_input.clear();
-                        self.vt_new_password.clear();
+                        self.vt_recovery_input.zeroize();
+                        self.vt_new_password.zeroize();
                         self.vt_needs_migration = false;
                         self.vaults_refresh();
                     }
@@ -504,7 +531,7 @@ impl App {
                     }
                 }
             }
-            Message::VtSlotPassword(s) => self.vt_slot_password = s,
+            Message::VtSlotPassword(s) => self.vt_slot_password = Zeroizing::new(s),
             Message::VtAddSlot => {
                 match vaults::add_keyslot(
                     &mut self.state.vaults,
@@ -513,7 +540,7 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_slot_password.clear();
+                        self.vt_slot_password.zeroize();
                         self.vaults_refresh();
                     }
                     Err(e) => {
@@ -540,8 +567,8 @@ impl App {
                 ) {
                     Ok(msg) => {
                         self.vt_status = PageStatus::ok(msg);
-                        self.vt_password.clear();
-                        self.vt_new_password.clear();
+                        self.vt_password.zeroize();
+                        self.vt_new_password.zeroize();
                         self.vaults_refresh();
                     }
                     Err(e) => {
@@ -565,7 +592,7 @@ impl App {
                             self.vt_status = PageStatus::ok(msg);
                             self.vt_erase_name.clear();
                             self.vt_erase_confirm.clear();
-                            self.vt_new_password.clear();
+                            self.vt_new_password.zeroize();
                             self.vaults_refresh();
                         }
                         Err(e) => {
@@ -575,7 +602,7 @@ impl App {
                 }
             }
 
-            Message::FlPassword(s) => self.fl_password = s,
+            Message::FlPassword(s) => self.fl_password = Zeroizing::new(s),
             Message::FlInput(s) => self.fl_input = s,
             Message::FlOutput(s) => self.fl_output = s,
             Message::FlPickInput => {
@@ -604,6 +631,7 @@ impl App {
                 match files::encrypt_file(&self.fl_password, &input, output.as_deref()) {
                     Ok((cipher, msg)) => {
                         self.fl_status = PageStatus::ok(msg);
+                        self.fl_password.zeroize();
                         if self.fl_output.is_empty() {
                             self.fl_output = cipher.display().to_string();
                         }
@@ -623,6 +651,7 @@ impl App {
                 match files::decrypt_file(&self.fl_password, &input, &output) {
                     Ok((_, _, msg)) => {
                         self.fl_status = PageStatus::ok(msg);
+                        self.fl_password.zeroize();
                     }
                     Err(e) => {
                         self.fl_status = PageStatus::err(format!("failed: {e}"));
@@ -630,11 +659,12 @@ impl App {
                 }
             }
 
-            Message::PwPassword(s) => self.pw_password = s,
+            Message::PwPassword(s) => self.pw_password = Zeroizing::new(s),
             Message::PwCreate => {
                 match passwords::create(&mut self.state.passwords, &self.pw_password) {
                     Ok(msg) => {
                         self.pw_status = PageStatus::ok(msg);
+                        self.pw_password.zeroize();
                         self.passwords_refresh();
                     }
                     Err(e) => {
@@ -646,6 +676,7 @@ impl App {
                 match passwords::unlock(&mut self.state.passwords, &self.pw_password) {
                     Ok(msg) => {
                         self.pw_status = PageStatus::ok(msg);
+                        self.pw_password.zeroize();
                         self.passwords_refresh();
                     }
                     Err(e) => {
@@ -656,6 +687,7 @@ impl App {
             Message::PwLock => match passwords::lock(&mut self.state.passwords) {
                 Ok(msg) => {
                     self.pw_status = PageStatus::info(msg);
+                    self.pw_password.zeroize();
                     self.passwords_refresh();
                 }
                 Err(e) => {
@@ -702,7 +734,7 @@ impl App {
                     Ok(secret) => {
                         self.pw_status =
                             PageStatus::ok(format!("Copied password for '{entry}' to clipboard"));
-                        return self.copy(secret);
+                        return self.copy(secret.to_string());
                     }
                     Err(e) => {
                         self.pw_status = PageStatus::err(format!("failed: {e}"));

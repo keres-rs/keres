@@ -254,13 +254,25 @@ where
 }
 
 /// Reads one raw plaintext chunk of up to [`CHUNK_SIZE`] bytes.
+///
+/// Loops until the buffer is full or the source reaches EOF so a reader that
+/// returns short reads still produces full-sized chunks whenever more data is
+/// available.
 fn read_raw_chunk(src: &mut dyn Read) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let mut buf = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
-    let n = src.read(&mut buf[..])?;
-    if n == 0 {
+    let mut filled = 0;
+    while filled < CHUNK_SIZE {
+        match src.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if filled == 0 {
         return Ok(None);
     }
-    buf.truncate(n);
+    buf.truncate(filled);
     Ok(Some(buf))
 }
 
@@ -787,6 +799,41 @@ mod tests {
         assert_eq!(count, 41);
 
         let (plain, read_total, read_count) = decrypt(&sealed, &key, 4);
+        assert_eq!(plain, data);
+        assert_eq!(read_total, total);
+        assert_eq!(read_count, count);
+    }
+
+    struct Dribble<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn short_reads_are_coalesced_into_full_chunks() {
+        let key = Key::generate();
+        let data = payload(CHUNK_SIZE + 17);
+        let mut src = Dribble {
+            data: &data,
+            pos: 0,
+        };
+        let mut sealed = Vec::new();
+        let (total, count) = write_chunks_impl(&mut sealed, &mut src, &key, b"context", 1).unwrap();
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(count, 2, "short reads must not create extra chunks");
+
+        let (plain, read_total, read_count) = decrypt(&sealed, &key, 1);
         assert_eq!(plain, data);
         assert_eq!(read_total, total);
         assert_eq!(read_count, count);

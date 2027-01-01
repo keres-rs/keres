@@ -38,6 +38,11 @@ pub enum Error {
     #[error("authentication failed: wrong password or corrupted data")]
     Authentication,
 
+    /// The vault index is older than the authenticated rollback anchor, or
+    /// its log/snapshot was replaced or truncated without a matching update.
+    #[error("vault index rollback or truncation detected")]
+    RollbackDetected,
+
     /// Symmetric encryption failed.
     #[error("encryption failed")]
     Encryption,

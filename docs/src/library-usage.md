@@ -361,6 +361,13 @@ the log. A record may be visible to a concurrent reader before its writer
 returns, but if that writer returns an error the machine-wide durability of
 the record is unknown; treat a failed mutation as "may have applied".
 
+A failed barrier is sticky for the group of writers sharing that in-process
+state: peers that were already waiting all receive the same error instead of
+starting a competing sync. The registry holds weak references, so once those
+tickets are dropped a later operation starts with fresh barrier state. Retry
+only after checking the vault (or after concurrent writers finish), because
+the failed mutation may still have applied.
+
 ## Integrity checks and cleanup
 
 ```rust
@@ -384,8 +391,9 @@ if report.missing.is_empty() && report.corrupted.is_empty() {
 `verify` authenticates every blob and the replayed index. It checks the
 plaintext size and the SHA-256 content hash recorded in the index, so a
 storage attacker cannot substitute an older valid blob under the same entry
-ID. It does not write plaintext to disk and does not detect rollback of the
-entire vault directory.
+ID. It does not write plaintext to disk. The authenticated in-vault rollback
+anchor detects log deletion/substitution and committed-record truncation, but
+not rollback of the entire vault directory including the anchor.
 
 `prune_orphans` deletes `.enc` blobs and stale temp files under `d/` that no
 index record references. It requires an unlocked vault and refuses to run if

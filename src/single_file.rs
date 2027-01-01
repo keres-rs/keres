@@ -193,7 +193,7 @@ pub fn encrypt_file_with_options(
         std::fs::rename(&tmp_path, &output_path)?;
         faults::hit();
         crate::fsutil::restrict_perms(&output_path);
-        crate::fsutil::sync_dir(output_path.parent().unwrap_or_else(|| Path::new(".")));
+        crate::fsutil::sync_dir(output_path.parent().unwrap_or_else(|| Path::new(".")))?;
         faults::hit();
         Ok(())
     })();
@@ -240,7 +240,7 @@ pub fn decrypt_file(password: &str, input: &Path, output: &Path) -> Result<Strin
 
         std::fs::rename(&tmp_path, output)?;
         faults::hit();
-        crate::fsutil::sync_dir(output.parent().unwrap_or_else(|| Path::new(".")));
+        crate::fsutil::sync_dir(output.parent().unwrap_or_else(|| Path::new(".")))?;
         faults::hit();
         Ok(name)
     })();

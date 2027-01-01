@@ -46,7 +46,7 @@ argon2 = "0.5"
 filetime = "0.2"
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 hkdf = "0.12"
-keres-memlock = { path = "keres-memlock", version = "0.9.1", optional = true }
+keres-memlock = { path = "keres-memlock", version = "0.9.2", optional = true }
 sha2 = "0.10"
 subtle = "2"
 serde = { version = "1.0", features = ["derive"] }
@@ -84,7 +84,7 @@ exclude = ["fuzz", "keres-desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 rust-version = "1.85"
 authors = ["Yash Sharma"]

@@ -4,7 +4,7 @@ All notable changes to this workspace are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.2] - 2027-01-01
 
 ### Security
 
@@ -17,6 +17,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deleting data.
 - Bound metadata reads for `vault.config`, recovery kits, and both recovery
   journals to fixed size limits before allocation.
+- Add an HMAC-authenticated rollback anchor (`d/.index.anchor`) and a stable
+  v5 manifest `vault_id`. Replay rejects a fully-framed final log record that
+  fails AEAD instead of silently truncating it, and deleting or replacing a
+  committed `.index.log` returns `Error::RollbackDetected`. Commits,
+  compaction, rotation, recovery, and migration update the anchor only after
+  the corresponding log/snapshot state is durable.
+- Reject all-zero and nonzero low-order X25519 public keys when parsing
+  recipient configs and public-key strings, before any agreement is attempted.
+- Surface directory-open and directory-fsync failures from Unix `atomic_write`
+  and other durability paths, except when the filesystem reports directory
+  fsync as unsupported; non-Unix platforms remain best-effort.
+- Fill encrypted chunks across short source reads instead of emitting small
+  chunks when a reader returns partial data.
+- The CLI captures `KERES_PASSWORD` into zeroizing memory and removes it from
+  its process environment at startup, and bounds password and recipient-key
+  file reads to 64 KiB.
+- The desktop client generates passwords with rejection sampling instead of
+  modulo reduction, stores secret UI fields in zeroizing buffers, clears
+  completed passphrase inputs, and scrubs copied secrets from the clipboard
+  after 30 seconds.
 
 ### Fixed
 
@@ -26,6 +46,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `VaultExists`, while an unrelated config-less index, index log, blobs, or
   recovery kit is still never overwritten. A failed initialization also locks
   the in-memory keystore so an unpersisted master key does not linger.
+- Manifest version 5 adds `vault_id` and is written on the first mutation of
+  older v3/v4 vaults, even when the logical index is unchanged. Whole-vault
+  rollback including the in-vault anchor remains a documented limitation.
+- Documented that a failed group-commit barrier is sticky only for the live
+  shared in-process state and that the failed mutation may still have applied;
+  the error text now includes retry guidance.
 
 ## [0.9.1] - 2026-12-26
 
@@ -499,6 +525,7 @@ Vaults and `.krs` containers written by 0.7.0 remain readable.
 
 - Pre-0.4 formats are retired; old files are rejected.
 
+[0.9.2]: https://github.com/Keres-rs/keres/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/Keres-rs/keres/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/Keres-rs/keres/compare/v0.8.3...v0.9.0
 [0.7.1]: https://github.com/Keres-rs/keres/compare/v0.7.0...v0.7.1

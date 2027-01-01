@@ -29,10 +29,11 @@ The checkpoints cover:
 
 - creating, writing, syncing, and renaming an atomic temp file, plus the
   parent-directory sync;
-- writing the initialization marker, initial snapshot, and config commit;
+- writing the initialization marker, initial snapshot, rollback anchor, and
+  config commit;
 - writing entry blobs and directory placeholders;
-- truncating a torn log tail and appending a new record (`write_all` and
-  `sync_data`);
+- truncating a torn log tail, appending a new record (`write_all`,
+  `sync_data`), and advancing the rollback anchor;
 - staging, committing, and cleaning up a compaction;
 - the rotation journal, manifest swap, config replacement, and log reset;
 - deleting blobs after a committed removal;
@@ -84,10 +85,14 @@ Covered:
   migration that crashed before its cut-over, and finishing an interrupted
   rotation or recovery transition;
 - recovery of interrupted compaction and rotation journals on the next open;
-- torn final log records: replay stops at the last valid record and the next
-  append truncates the tail;
+- torn final log records: short trailing bytes are ignored and the next append
+  truncates them, while a full-sized record that fails AEAD is an error;
+- rollback-anchor ordering: a record can be newer than the anchor after a
+  crash, and is accepted and re-anchored on load;
 - the copy-on-write rule for replaces and the commit-before-delete rule for
   removals.
+- directory-sync failures on Unix are reported except where the filesystem
+  reports directory fsync unsupported; the failure may occur after the rename.
 
 Not covered by this harness:
 

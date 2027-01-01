@@ -65,6 +65,7 @@ Vault objects (kind = hkdf):
   entry blob:   master ──HKDF(object_salt, "keres-container-v1/" ‖ entry_id)──► content key
   manifest:     master ──HKDF(object_salt, "keres-container-v1/vault-manifest")──► content key
   index log:    master ──HKDF(log_id, "keres-vault-index-log-v1")──► log key
+  index anchor: master ──HKDF(salt, "keres-rollback-anchor-v1")──► anchor MAC key
 ```
 
 Properties that follow:
@@ -290,6 +291,7 @@ myvault/
 └── d/
     ├── .manifest.enc         compacted index snapshot (kind-0 container)
     ├── .index.log            encrypted append-only mutations
+    ├── .index.anchor         authenticated rollback/truncation anchor
     ├── .index.compact        transient compaction journal
     ├── .manifest.enc.next    staged manifest during rotation
     ├── .index.log.next       staged log during compaction
@@ -471,10 +473,12 @@ seconds plus nanoseconds, normalized so pre-epoch times are represented
 exactly. Both fields are absent for entries added from a reader (there is no
 source filesystem) and for entries migrated from a v2 manifest.
 
-Manifest version 4 introduced `mode` and `modified`. A v3 snapshot is read
-normally, but the first mutation rewrites it as v4 even when the logical index
-did not change. This prevents an older binary, which cannot represent the new
-fields, from appending log records that silently drop them.
+Manifest version 4 introduced `mode` and `modified`; version 5 adds a random
+128-bit `vault_id` that binds the snapshot to the rollback anchor. v3 and v4
+snapshots are read normally, but the first mutation rewrites them as v5 even
+when the logical index did not change. This prevents an older binary, which
+cannot represent the new fields, from appending log records that silently drop
+them.
 
 The index is stored in two parts:
 
@@ -506,23 +510,44 @@ The snapshot's authenticated JSON also carries a monotonic `generation`
 (pre-generation v3 snapshots read as `0`). A log must declare the same
 generation as the snapshot it extends; a mismatch is `InvalidVault`.
 Compaction writes `generation + 1` into the new snapshot and its empty log.
-Generations make replace/compaction swaps unambiguous, but without
-hardware-backed state they are not rollback detectors.
+
+Beside the log is `d/.index.anchor`, a small bounded JSON file authenticated
+with HMAC-SHA256 under a key derived from the vault master. It records the
+vault's random `vault_id`, the latest committed snapshot `generation`, the
+number of committed log `records`, and the active `log_id` (if any). A missing
+anchor on a v5 snapshot, a mismatched `vault_id`, an older
+`(generation, records)` tuple, or a replaced log id is
+`Error::RollbackDetected`; a crash-level newer state is accepted and refreshes
+the anchor. The anchor lives inside the vault directory, so it detects
+per-log deletion, substitution, and truncation but not a coherent rollback of
+the entire directory including the anchor.
 
 A log batch is written with one `write_all` under the exclusive vault lock.
 The writer then releases the lock and waits for a **group commit** barrier:
 the first waiter takes the lock back and calls `sync_data` once for every
-record appended since the previous barrier. Writers that arrive while a
-barrier is in flight join the next one. Because the log is one file, any
-durable record implies the whole prefix is durable, so sharing a barrier never
-weakens the guarantee that a successful mutation is on disk before it returns.
-A crash may leave a torn final record; replay stops at the last valid record
-and the next append truncates the tail. Damage in the middle of the log is an
-error, never a silent truncation.
+record appended since the previous barrier, then atomically advances the
+rollback anchor before releasing the lock. Writers that arrive while a barrier
+is in flight join the next one. Because the log is one file, any durable
+record implies the whole prefix is durable, so sharing a barrier never weakens
+the guarantee that a successful mutation is on disk before it returns. A
+crash may leave a short final record; replay stops at the last valid record
+and the next append truncates that incomplete tail. A fully-framed final
+record that fails AEAD is `Authentication`, never a torn write, and damage in
+the middle of the log is likewise fatal. Deleting a log that the anchor says
+was committed is `RollbackDetected`.
 
-Compaction, rotation, and migration hold the lock throughout and flush any
-pending group before they replace or delete the log. A record can therefore
-never be dropped by a snapshot swap that did not include it.
+Compaction, rotation, and migration hold the lock throughout, flush any
+pending group (including its anchor update), and advance the anchor before
+removing their recovery journal. A record can therefore never be dropped by a
+snapshot swap that did not include it.
+
+A barrier failure is sticky for the live group: concurrent writers sharing the
+same in-process state receive the same error rather than racing another sync.
+The registry holds only weak references, so once those tickets are gone a
+later operation starts with fresh barrier state. Because the failed record may
+already have reached the log, callers must treat it as possibly applied and
+re-check or retry only after in-flight writers finish; the error text includes
+that guidance.
 
 When the log reaches 512 records or 8 MiB, the next save compacts it: a fresh
 snapshot is written, a new empty log is created that names it by SHA-256, and
@@ -534,12 +559,13 @@ snapshot under the master key verify. Deep rotation and migration install a
 new snapshot and remove any log encrypted under the old index key.
 
 Version 2 manifests are rejected by the reader with `MigrationRequired` (and
-an empty ID in a v3 or v4 manifest is rejected as `InvalidVault`; IDs are the
-root of blob identity, so a missing one cannot be repaired safely).
+an empty ID in a v3, v4, or v5 manifest is rejected as `InvalidVault`; IDs are
+the root of blob identity, so a missing one cannot be repaired safely).
 `Vault::migrate` / `keres migrate` upgrades a v2 vault in place: it
 re-encrypts every entry under a fresh ID, then commits the current snapshot
 atomically. A failure before that commit leaves the legacy manifest intact.
-Versions 3 and 4 are both accepted; v3 is upgraded to v4 on the next write.
+Versions 3 and 4 are both accepted; they are upgraded to v5 on the next
+write.
 
 Load semantics:
 
@@ -548,6 +574,10 @@ Load semantics:
 | Snapshot absent | **error** — only `init` creates the first snapshot; treating it as empty would drop every record on the next save |
 | Snapshot present but damaged, truncated, or unauthentic | **error** — never silently empty |
 | Log present but snapshot absent, or bound to another snapshot/generation | **error** |
+| Log missing while the v5 anchor names one, or deleted after records were committed | `RollbackDetected` |
+| Anchor missing, damaged, or older than the replayed index | **error** (or accepted and refreshed when the replayed index is legitimately newer after a crash) |
+| Final log record incomplete | short tail ignored; next append truncates it |
+| Final log record full-sized but failing AEAD | `Authentication` — never truncated |
 | Snapshot larger than the 64 MiB cap | rejected before allocation on read; writes and rotation refuse a snapshot that would exceed it |
 
 ### Vault operations
@@ -595,10 +625,14 @@ state.
 
 - All persistent writes go through: create a temp file in the same directory →
   restrict to owner-only → write → `sync_all()` → `rename()` over the target
-  → `sync_dir()` on the parent directory.
+  → `sync_dir()` on the parent directory. Directory-sync errors are returned
+  on Unix except where the filesystem reports directory fsync unsupported;
+  elsewhere the sync is best-effort.
 - Containers and snapshots are immutable once written; updates replace whole
   files via temp + rename. The index log is the one append-in-place file; it is
-  record-framed so a torn final write is detected and truncated.
+  record-framed so a short torn final write is detected and truncated, while a
+  full-sized record failing AEAD is rejected. The authenticated rollback
+  anchor is updated only after the log record is durable.
 - A failure mid-add leaves unreferenced blobs (the index batch was not
   appended). They are invisible to readers and reclaimed by
   `verify --prune` / `Vault::prune_orphans`.
@@ -697,7 +731,7 @@ Rules that keep the ecosystem stable:
    versions with `UnsupportedVersion`. Released versions remain readable.
 3. A released `PayloadType` never changes meaning. New object kinds are new
    types with new AAD contexts.
-4. Schema-bearing payloads (config v4, manifest v4) carry their own inner
+4. Schema-bearing payloads (config v4, manifest v5) carry their own inner
    version integers, checked after authentication. The current manifest reader
    also accepts v3 and upgrades it on the next write.
 5. Only the current format is accepted. Any other magic returns
@@ -723,6 +757,7 @@ One enum (`Error`, via `thiserror`), with `Result<T> = std::result::Result<T, Er
 | Variant | Meaning |
 |---|---|
 | `Authentication` | Wrong password/key **or** any tampering — indistinguishable on purpose |
+| `RollbackDetected` | Authenticated index state is older than the rollback anchor, or its log/anchor is missing or replaced |
 | `InvalidHeader` | Malformed kind, lengths, or trailer |
 | `UnsupportedVersion(u32)` | Envelope/schema/config version newer than supported |
 | `MigrationRequired` | Legacy vault manifest; run `keres migrate` |

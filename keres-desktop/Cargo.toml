@@ -28,6 +28,7 @@ keres = { path = ".." }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "thread-pool"] }
 tempfile = "3"
+zeroize = "1.7"
 
 [profile.dev]
 opt-level = 2

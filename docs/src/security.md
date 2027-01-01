@@ -127,8 +127,9 @@ password and a tampered wrapping are both reported as
 A recipient wrapping uses ephemeral-static X25519. The owner generates an
 ephemeral key pair, computes `ss = X25519(sk_e, pk_r)`, derives
 `KEK = HKDF-SHA256(ss, salt = pk_e ‖ pk_r, info = "keres-vault-recipient-v1")`,
-and seals the master key with a random nonce. A non-contributory (low-order)
-exchange is rejected at both wrap and open time.
+and seals the master key with a random nonce. All-zero and other low-order
+public keys are rejected when `vault.config` is parsed, and a non-contributory
+exchange is also rejected at wrap and open time.
 
 AAD binds the recipient id and both public keys, so a wrapping cannot be
 transplanted to another slot or re-pointed at a different recipient. The
@@ -170,6 +171,10 @@ copied together with the old key or config.
 - `Debug` for `Key` and `RecoveryCode` redacts the value.
 - Keys are not serialized, logged, or included in errors.
 - `Vault::lock` drops the in-memory master key.
+- The CLI removes `KERES_PASSWORD` from its process environment after copying
+  it into zeroizing memory. The desktop client stores secret inputs in
+  zeroizing buffers and clears copied secrets from the clipboard after 30
+  seconds.
 - The optional, off-by-default `memlock` Cargo feature moves the long-lived
   vault master key into locked, core-dump-excluded memory where supported.
   Locking failure is reported as `Error::MemoryLock` rather than falling back
@@ -187,7 +192,11 @@ workspace crate, so the `keres` crate itself keeps `#![forbid(unsafe_code)]`.
 ## Filesystem and crash safety
 
 - All persistent writes use: create a temp file in the same directory →
-  restrict permissions → write → `sync_all` → `rename` → `sync_dir`.
+  restrict permissions → write → `sync_all` → `rename` → `sync_dir`. On
+  Unix, directory-open and directory-fsync failures are surfaced except when
+  the filesystem reports directory fsync as unsupported; non-Unix platforms
+  treat directory sync as best-effort. A caller that sees a directory-sync
+  error after a rename must treat the rename as possibly applied.
 - Temp files are opened with `O_CREAT | O_EXCL`, so an existing path or
   planted symlink causes failure instead of being written through. On Unix
   they are mode `0600` from creation.
@@ -236,7 +245,7 @@ Keres uses two informal levels in its documentation:
 | Modification times | OS-level | OS-level | Not coarsened |
 | Index mutation count / order | Visible via log size | Visible via log size | Group commit coalesces fsyncs; timing jitter and count bucketing are future work |
 | Deleted-entry recoverability | Blob removed | Blob removed | Old copies remain decryptable unless `erase` is used |
-| Rollback to an older valid copy | Possible | Possible | No external anchor yet; see [rollback detection](./rollback-detection.md) |
+| Rollback to an older valid copy | Possible | Possible | In-vault anchor detects log deletion/truncation and partial-state swaps; whole-directory rollback including the anchor still requires external state; see [rollback detection](./rollback-detection.md) |
 
 Padding hides exact sizes, not which blob was accessed or when. It also adds
 storage overhead: adaptive padding wastes up to the current bucket size.
@@ -271,10 +280,13 @@ only. Verification does not detect a rollback of the entire vault directory.
    split.
 5. **Size leakage by default.** Ciphertext length reveals plaintext length
    unless padding is enabled. Padding is opt-in.
-6. **No hardware-backed anti-rollback.** Restoring an older valid vault
-   directory is possible. Content hashes and index generations detect some
-   local substitutions, not a full-directory rollback. A truncated index-log
-   tail is indistinguishable from an interrupted append.
+6. **No hardware-backed anti-rollback.** Restoring an older coherent vault
+   directory, including its `.index.anchor`, is still possible. Content hashes,
+   index generations, and the authenticated in-vault rollback anchor detect
+   log deletion/substitution and committed-tail truncation, but they cannot
+   detect a full-directory rollback or distinguish one from a restore without
+   trusted external state. A short uncommitted tail after a crash remains
+   indistinguishable from an interrupted append by design.
 7. **Operation-pattern leakage.** The index log reveals how many mutations
    occurred and roughly when. Access patterns are not hidden.
 8. **No independent audit.** The implementation has not been reviewed by an
@@ -304,9 +316,10 @@ This list is also the starting point for quote requests.
 3. **Key commitment and partitioning oracles.** Whether the absence of a
    commitment tag is exploitable for password-derived `.krs` files, and
    whether single-key containers are sufficient in practice.
-4. **Rollback and truncation.** Whole-directory rollback, index-log tail
-   truncation, and the interaction between content hashes, generation
-   numbers, and compaction.
+4. **Rollback and truncation.** Whole-directory rollback, the in-vault
+   rollback anchor and its ordering with group commit/compaction/rotation,
+   strict full-record truncation handling, and the interaction between
+   content hashes, generation numbers, and compaction.
 5. **Metadata leakage.** What the padding scheme actually hides, and whether
    this document matches the implementation.
 6. **Filesystem and crash safety.** Temp-file handling, permissions,

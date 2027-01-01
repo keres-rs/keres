@@ -27,8 +27,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
+use crate::crypto::Key;
 use crate::error::{Error, Result};
-use crate::vault::index_log;
+use crate::vault::index_log::{self, AnchorTarget};
 use crate::vault::lock::VaultLock;
 
 /// A registered append that has been written but not necessarily fsynced.
@@ -52,8 +53,12 @@ struct Inner {
     completed_epoch: u64,
     /// Whether a waiter is currently performing the group fsync.
     syncing: bool,
-    /// Sticky I/O error from a failed barrier.
+    /// Sticky I/O error from a failed barrier. Shared only by tickets for
+    /// this `State`; because the registry holds a `Weak` reference, a fresh
+    /// operation after all in-flight peers have dropped starts a new state.
     failed: Option<String>,
+    /// Latest rollback-anchor target registered with the log record.
+    pending_anchor: Option<(u64, Key, AnchorTarget)>,
 }
 
 impl Ticket {
@@ -99,9 +104,15 @@ impl Ticket {
                 // The lock guarantees no append is in flight, so every
                 // registered epoch is fully written to this log.
                 let target = inner.next_epoch;
+                let anchor = take_pending_anchor(&mut inner, target);
                 drop(inner);
 
-                let result = index_log::sync_log(&self.vault_dir);
+                let result = index_log::sync_log(&self.vault_dir).and_then(|()| {
+                    // The record is durable now; advance the rollback anchor
+                    // before releasing the lock so a rollback cannot hide the
+                    // acknowledged commit.
+                    persist_anchor(&self.vault_dir, anchor)
+                });
                 drop(lock);
 
                 inner = guard(&self.state.inner);
@@ -123,12 +134,16 @@ impl Ticket {
 }
 
 /// Registers a record that has just been written to the log.
-pub(crate) fn register(vault_dir: &Path) -> Ticket {
+pub(crate) fn register(vault_dir: &Path, master: &Key, anchor: Option<AnchorTarget>) -> Ticket {
     let state = state_for(vault_dir);
     let epoch = {
         let mut inner = guard(&state.inner);
         inner.next_epoch += 1;
-        inner.next_epoch
+        let epoch = inner.next_epoch;
+        if let Some(anchor) = anchor {
+            inner.pending_anchor = Some((epoch, master.clone(), anchor));
+        }
+        epoch
     };
     Ticket {
         state,
@@ -138,7 +153,7 @@ pub(crate) fn register(vault_dir: &Path) -> Ticket {
 }
 
 /// Makes every record appended so far durable before the caller replaces or
-/// removes the log.
+/// removes the log, and advances the rollback anchor for them.
 ///
 /// Callers must hold the exclusive vault lock, which prevents new appends from
 /// registering while this runs. Returns immediately when this process has no
@@ -148,7 +163,7 @@ pub(crate) fn flush_locked(vault_dir: &Path) -> Result<()> {
         return Ok(());
     };
 
-    let inner = guard(&state.inner);
+    let mut inner = guard(&state.inner);
     if let Some(message) = inner.failed.clone() {
         return Err(commit_failed(&message));
     }
@@ -156,9 +171,10 @@ pub(crate) fn flush_locked(vault_dir: &Path) -> Result<()> {
     if target <= inner.completed_epoch {
         return Ok(());
     }
+    let anchor = take_pending_anchor(&mut inner, target);
     drop(inner);
 
-    let result = index_log::sync_log(vault_dir);
+    let result = index_log::sync_log(vault_dir).and_then(|()| persist_anchor(vault_dir, anchor));
 
     let mut inner = guard(&state.inner);
     match &result {
@@ -169,8 +185,34 @@ pub(crate) fn flush_locked(vault_dir: &Path) -> Result<()> {
     result
 }
 
+/// Takes the newest pending anchor target covered by `target`, releasing the
+/// cloned master key from global state once the barrier handles it.
+fn take_pending_anchor(inner: &mut Inner, target: u64) -> Option<(Key, AnchorTarget)> {
+    if inner
+        .pending_anchor
+        .as_ref()
+        .is_some_and(|(epoch, _, _)| *epoch <= target)
+    {
+        inner
+            .pending_anchor
+            .take()
+            .map(|(_, master, target)| (master, target))
+    } else {
+        None
+    }
+}
+
+fn persist_anchor(vault_dir: &Path, anchor: Option<(Key, AnchorTarget)>) -> Result<()> {
+    match anchor {
+        Some((master, target)) => index_log::write_anchor_monotonic(vault_dir, &master, &target),
+        None => Ok(()),
+    }
+}
+
 fn commit_failed(message: &str) -> Error {
-    Error::Operation(format!("index commit failed: {message}"))
+    Error::Operation(format!(
+        "index commit failed: {message}; the mutation may have applied — retry after concurrent writers finish"
+    ))
 }
 
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -200,6 +242,8 @@ fn state_for(vault_dir: &Path) -> Arc<State> {
     if let Some(state) = map.get(&key).and_then(Weak::upgrade) {
         return state;
     }
+    // Expired states are dropped here. A failed barrier therefore poisons
+    // only tickets that were live together; a later operation starts clean.
     map.retain(|_, weak| weak.strong_count() > 0);
     let state = Arc::new(State::default());
     map.insert(key, Arc::downgrade(&state));

@@ -74,7 +74,8 @@ Invariants enforced before any expensive work:
 - slot ids and recipient ids are non-empty and unique across both arrays;
 - every binary field has its exact fixed length;
 - labels are at most 128 bytes and contain no control characters;
-- a recipient public key is not all zero.
+- recipient and ephemeral public keys are valid contributory X25519 points;
+  all-zero and other low-order points are rejected at parse time.
 
 Version 3 configs parse with an empty recipient list and are rewritten as
 version 4 by the next operation that persists the config. An unknown version
@@ -102,8 +103,10 @@ ct    = AES-256-GCM-Seal(kek, n, master,
 HKDF extraction binds both public keys, and the GCM AAD binds the slot id and
 both public keys. Moving the wrapped bytes to another slot, swapping the
 ephemeral key, or replacing the recipient key therefore fails authentication.
-A non-contributory exchange (low-order point yielding the identity) is rejected
-with `Error::Operation` at wrap time and skipped at open time.
+All-zero and other low-order points are rejected while parsing the config
+(`Error::InvalidVault`) and when parsing a public-key string
+(`Error::Operation`). A non-contributory exchange is still rejected at wrap
+time and skipped at open time as defense in depth.
 
 Each wrapping uses a fresh ephemeral key, so the random GCM nonce has the same
 safety argument as the existing password keyslots: the key is effectively
@@ -188,7 +191,7 @@ migrate, or manage keyslots still require a password and reject the flag.
 - wrong private key, tampered config, transplanted slot, low-order public key;
 - v3 config parses and upgrades to v4 on the next write;
 - v4 validation rejects empty/duplicate ids, bad lengths, oversized or
-  control-character labels, and zero public keys;
+  control-character labels, and all-zero or nonzero low-order public keys;
 - adding and removing recipients leaves password slots working;
 - removing the last password keyslot is refused even with recipients present;
 - rotation discards recipients and reports the count; recovery discards them;

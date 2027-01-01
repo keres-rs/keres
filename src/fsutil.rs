@@ -174,21 +174,51 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
+        faults::hit();
+        write_result
     } else {
-        sync_dir(path.parent().expect("checked above"));
+        let sync_result = sync_dir(path.parent().expect("checked above"));
+        faults::hit();
+        sync_result
     }
-    faults::hit();
-    write_result
 }
 
-/// Best-effort directory fsync so renames are durable across power loss.
-pub(crate) fn sync_dir(dir: &Path) {
+/// Flushes a directory entry change to disk so renames are durable across
+/// power loss.
+///
+/// On Unix this opens the directory and calls `sync_all`. Filesystems that
+/// report directory fsync as unsupported are treated as best-effort, matching
+/// platforms without an exposed directory-fsync primitive; other errors are
+/// returned so callers can report that durability was not confirmed.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    // `Path::parent` for a relative file name yields `Some("")`; treat that
+    // as the current directory rather than trying to open an empty path.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+    {
+        let d = File::open(dir)?;
+        match d.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     #[cfg(not(unix))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Restricts permissions of an existing file to owner-only on Unix.
@@ -303,6 +333,16 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_surfaces_errors_for_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(sync_dir(&missing).is_err());
+        assert!(sync_dir(dir.path()).is_ok());
+        assert!(sync_dir(Path::new("")).is_ok());
     }
 
     #[cfg(unix)]

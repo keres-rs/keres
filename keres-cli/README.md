@@ -64,8 +64,10 @@ $ keres remove personal notes.txt
 ```
 
 Passwords are read from a terminal prompt, or from the `KERES_PASSWORD`
-environment variable for scripts and CI. The library's threat model still
-applies: see [SECURITY.md](https://github.com/Keres-rs/keres/blob/main/SECURITY.md).
+environment variable for scripts and CI. The CLI copies `KERES_PASSWORD` into
+zeroizing memory and removes it from its process environment at startup;
+password and recipient-key files are limited to 64 KiB. The library's threat
+model still applies: see [SECURITY.md](https://github.com/Keres-rs/keres/blob/main/SECURITY.md).
 
 ## Development
 

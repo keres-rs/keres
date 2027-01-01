@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -341,17 +341,38 @@ enum RecipientCommands {
     },
 }
 
+/// Largest password or recipient-key file read by the CLI.
+const MAX_CREDENTIAL_FILE_LEN: u64 = 64 * 1024;
+
 /// Where the password for this invocation comes from.
 ///
 /// Explicit flags win over `KERES_PASSWORD`, which wins over an interactive
-/// prompt. Every value is held in a [`Zeroizing`] buffer so it is scrubbed
-/// when the command finishes.
+/// prompt. `KERES_PASSWORD` is copied into a [`Zeroizing`] buffer and removed
+/// from the process environment at startup, so it is not inherited by child
+/// processes or read back later. Every password value is scrubbed when it is
+/// dropped.
 struct PasswordSource {
     file: Option<PathBuf>,
     stdin: bool,
+    env_password: Option<Zeroizing<String>>,
 }
 
 impl PasswordSource {
+    fn from_cli(file: Option<PathBuf>, stdin: bool) -> Self {
+        let use_env = file.is_none() && !stdin;
+        let env_password = if use_env {
+            std::env::var("KERES_PASSWORD").ok().map(Zeroizing::new)
+        } else {
+            None
+        };
+        std::env::remove_var("KERES_PASSWORD");
+        Self {
+            file,
+            stdin,
+            env_password,
+        }
+    }
+
     fn read(&self, prompt: &str) -> Result<Zeroizing<String>> {
         let password = self.read_inner(prompt)?;
         if password.is_empty() {
@@ -362,19 +383,38 @@ impl PasswordSource {
 
     fn read_inner(&self, prompt: &str) -> Result<Zeroizing<String>> {
         if let Some(path) = &self.file {
-            let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-                Error::Operation(format!("cannot read password file {}: {e}", path.display()))
-            })?);
+            let raw = read_secret_file(path, "password file")?;
             return Ok(Zeroizing::new(first_line(&raw).to_string()));
         }
         if self.stdin {
             return read_stdin_line();
         }
-        if let Ok(password) = std::env::var("KERES_PASSWORD") {
-            return Ok(Zeroizing::new(password));
+        if let Some(password) = &self.env_password {
+            return Ok(password.clone());
         }
         prompt_interactive(prompt)
     }
+}
+
+/// Reads a UTF-8 credential file up to [`MAX_CREDENTIAL_FILE_LEN`] bytes.
+fn read_secret_file(path: &Path, what: &str) -> Result<Zeroizing<String>> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| Error::Operation(format!("cannot read {what} {}: {e}", path.display())))?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_CREDENTIAL_FILE_LEN as usize + 1));
+    (&mut file)
+        .take(MAX_CREDENTIAL_FILE_LEN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Operation(format!("cannot read {what} {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_FILE_LEN {
+        return Err(Error::Operation(format!(
+            "{what} {} exceeds the {} byte limit",
+            path.display(),
+            MAX_CREDENTIAL_FILE_LEN
+        )));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Operation(format!("{what} {} is not valid UTF-8", path.display())))?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 fn first_line(text: &str) -> &str {
@@ -399,9 +439,7 @@ fn read_recipient_key(path: &Path) -> Result<RecipientKey> {
             )));
         }
     }
-    let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-        Error::Operation(format!("cannot read recipient key {}: {e}", path.display()))
-    })?);
+    let raw = read_secret_file(path, "recipient key")?;
     RecipientKey::parse(first_line(&raw))
 }
 
@@ -597,10 +635,7 @@ fn parse_padding(value: &str) -> Result<Padding> {
 }
 fn main() {
     let cli = Cli::parse();
-    let passwords = PasswordSource {
-        file: cli.password_file,
-        stdin: cli.password_stdin,
-    };
+    let passwords = PasswordSource::from_cli(cli.password_file, cli.password_stdin);
     if let Err(e) = run(cli.command, &passwords, cli.recipient_key.as_deref()) {
         eprintln!("Error: {e}");
         std::process::exit(1);
@@ -1268,5 +1303,57 @@ mod tests {
             } if vault == "personal"
         ));
         assert_eq!(cli.recipient_key.as_deref(), Some(Path::new("alice.key")));
+    }
+
+    #[test]
+    fn password_files_are_bounded_and_use_only_the_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let line_path = dir.path().join("password.txt");
+        std::fs::write(&line_path, b"secret\nignored\n").unwrap();
+        let source = PasswordSource {
+            file: Some(line_path),
+            stdin: false,
+            env_password: None,
+        };
+        assert_eq!(source.read("pw").unwrap().as_str(), "secret");
+
+        let big_path = dir.path().join("big-password.txt");
+        std::fs::write(&big_path, vec![b'a'; MAX_CREDENTIAL_FILE_LEN as usize + 1]).unwrap();
+        let source = PasswordSource {
+            file: Some(big_path),
+            stdin: false,
+            env_password: None,
+        };
+        let error = source.read("pw").unwrap_err().to_string();
+        assert!(error.contains("exceeds the 65536 byte limit"), "{error}");
+    }
+
+    #[test]
+    fn recipient_key_files_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.key");
+        std::fs::write(&path, vec![b'a'; MAX_CREDENTIAL_FILE_LEN as usize + 1]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = read_recipient_key(&path).unwrap_err().to_string();
+        assert!(error.contains("exceeds the 65536 byte limit"), "{error}");
+    }
+
+    #[test]
+    fn cli_captures_and_removes_keres_password_from_the_environment() {
+        std::env::set_var("KERES_PASSWORD", "from-environment");
+        let source = PasswordSource::from_cli(None, false);
+        assert!(std::env::var_os("KERES_PASSWORD").is_none());
+        assert_eq!(
+            source.read("password").unwrap().as_str(),
+            "from-environment"
+        );
+        assert_eq!(
+            source.read("confirmation").unwrap().as_str(),
+            "from-environment"
+        );
     }
 }
